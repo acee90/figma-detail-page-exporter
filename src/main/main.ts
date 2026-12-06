@@ -1,268 +1,177 @@
 import {
-  inspectGifBytes,
   isGifSignature,
-  type AnalyzedImageFill,
-  type DetectedImageFormat,
+  type ExportJobRequestItem,
   type MainToUiMessage,
   type SelectionReport,
   type UiToMainMessage,
 } from '../core';
+import { analyzeFrameScene, computeFrameSnapshotHash } from './analyzer';
 import { createT01Fixtures } from './fixtures';
-
-const IMAGE_READ_CONCURRENCY = 4;
-
-type Matrix2x3 = readonly [readonly [number, number, number], readonly [number, number, number]];
-
-function invertTransform(t: Transform): Matrix2x3 | null {
-  const a = t[0][0];
-  const b = t[0][1];
-  const tx = t[0][2];
-  const c = t[1][0];
-  const d = t[1][1];
-  const ty = t[1][2];
-
-  const det = a * d - b * c;
-  if (Math.abs(det) < 1e-12) {
-    return null;
-  }
-
-  const invDet = 1 / det;
-  const ia = d * invDet;
-  const ib = -b * invDet;
-  const ic = -c * invDet;
-  const id = a * invDet;
-  return [
-    [ia, ib, -(ia * tx + ib * ty)],
-    [ic, id, -(ic * tx + id * ty)],
-  ];
-}
-
-function multiplyTransforms(a: Matrix2x3, b: Transform): Matrix2x3 {
-  return [
-    [
-      a[0][0] * b[0][0] + a[0][1] * b[1][0],
-      a[0][0] * b[0][1] + a[0][1] * b[1][1],
-      a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2],
-    ],
-    [
-      a[1][0] * b[0][0] + a[1][1] * b[1][0],
-      a[1][0] * b[0][1] + a[1][1] * b[1][1],
-      a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2],
-    ],
-  ];
-}
-
-function getLocalBounds(
-  rootInverse: Matrix2x3 | null,
-  node: SceneNode,
-): { top: number; bottom: number } {
-  if (!rootInverse || !('absoluteTransform' in node)) {
-    return { top: 0, bottom: node.height };
-  }
-  const rel = multiplyTransforms(rootInverse, node.absoluteTransform);
-  const w = node.width;
-  const h = node.height;
-  const ys = [
-    rel[1][2],
-    rel[1][0] * w + rel[1][2],
-    rel[1][1] * h + rel[1][2],
-    rel[1][0] * w + rel[1][1] * h + rel[1][2],
-  ];
-  return {
-    top: Math.min(...ys),
-    bottom: Math.max(...ys),
-  };
-}
-
-function detectImageFormat(bytes: Uint8Array): DetectedImageFormat {
-  if (isGifSignature(bytes)) {
-    return 'GIF';
-  }
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return 'PNG';
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'JPEG';
-  }
-  return 'UNKNOWN';
-}
-
-interface RawFillCandidate {
-  nodeId: string;
-  nodeName: string;
-  nodeType: string;
-  fillIndex: number;
-  imageHash: string;
-  scaleMode: string;
-  layerWidth: number;
-  layerHeight: number;
-  localTop: number;
-  localBottom: number;
-}
-
-function collectVisibleImageFills(
-  root: FrameNode,
-): { candidates: RawFillCandidate[]; mixedFillNodeNames: string[] } {
-  const candidates: RawFillCandidate[] = [];
-  const mixedFillNodeNames: string[] = [];
-  const rootInverse = invertTransform(root.absoluteTransform);
-
-  function walk(node: SceneNode): void {
-    if ('visible' in node && !node.visible) {
-      return;
-    }
-    if ('opacity' in node && node.opacity === 0) {
-      return;
-    }
-
-    if ('fills' in node) {
-      const fills = node.fills;
-      if (fills === figma.mixed) {
-        mixedFillNodeNames.push(node.name);
-      } else if (Array.isArray(fills)) {
-        const bounds = getLocalBounds(rootInverse, node);
-        for (let i = 0; i < fills.length; i += 1) {
-          const paint = fills[i];
-          if (!paint || paint.visible === false || (paint.opacity ?? 1) === 0) {
-            continue;
-          }
-          if (paint.type === 'IMAGE' && paint.imageHash) {
-            candidates.push({
-              nodeId: node.id,
-              nodeName: node.name,
-              nodeType: node.type,
-              fillIndex: i,
-              imageHash: paint.imageHash,
-              scaleMode: paint.scaleMode,
-              layerWidth: node.width,
-              layerHeight: node.height,
-              localTop: bounds.top,
-              localBottom: bounds.bottom,
-            });
-          }
-        }
-      }
-    }
-
-    if ('children' in node) {
-      for (const child of node.children) {
-        walk(child);
-      }
-    }
-  }
-
-  walk(root);
-  return { candidates, mixedFillNodeNames };
-}
-
-async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-
-  async function runNext(): Promise<void> {
-    while (nextIndex < items.length) {
-      const current = nextIndex;
-      nextIndex += 1;
-      const item = items[current];
-      if (item !== undefined) {
-        results[current] = await worker(item);
-      }
-    }
-  }
-
-  const poolSize = Math.min(limit, items.length);
-  const runners: Promise<void>[] = [];
-  for (let i = 0; i < poolSize; i += 1) {
-    runners.push(runNext());
-  }
-  await Promise.all(runners);
-  return results;
-}
+import {
+  cleanupActiveTempNodesSync,
+  cleanupOrphanTempNodes,
+  createJpegRenderSession,
+  isTempExportNode,
+  type JpegRenderSession,
+} from './renderer';
 
 function postToUi(message: MainToUiMessage): void {
   figma.ui.postMessage(message);
 }
 
 let activeAnalysisId = 0;
+let analyzedFrameId: string | null = null;
+let analyzedPage: PageNode | null = null;
+let notifiedStaleForCurrentAnalysis = false;
+let cleanedOrphanCount = 0;
+
+let isExporting = false;
+let activeExportJobId: string | null = null;
+const cancelledJobIds = new Set<string>();
+
+interface PendingAck {
+  jobId: string;
+  index: number;
+  resolve: () => void;
+}
+let pendingAck: PendingAck | null = null;
+
+function resolvePendingAckIfMatch(jobId: string, index?: number): void {
+  if (!pendingAck || pendingAck.jobId !== jobId) {
+    return;
+  }
+  if (index !== undefined && pendingAck.index !== index) {
+    return;
+  }
+  const resolve = pendingAck.resolve;
+  pendingAck = null;
+  resolve();
+}
+
+function waitForItemAck(jobId: string, index: number): Promise<void> {
+  if (cancelledJobIds.has(jobId)) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    pendingAck = { jobId, index, resolve };
+  });
+}
+
+function isJobCancelled(jobId: string): boolean {
+  return cancelledJobIds.has(jobId) || activeExportJobId !== jobId;
+}
+
+function handlePageNodeChange(event: NodeChangeEvent): void {
+  if (isExporting || !analyzedFrameId || notifiedStaleForCurrentAnalysis) {
+    return;
+  }
+  const hasRelevantChange = event.nodeChanges.some((change) => {
+    const node = change.type === 'DELETE' ? change.node : change.node;
+    if (isTempExportNode(node as BaseNode)) {
+      return false;
+    }
+    return true;
+  });
+  if (!hasRelevantChange) {
+    return;
+  }
+  notifiedStaleForCurrentAnalysis = true;
+  postToUi({
+    type: 'analysis-stale',
+    frameId: analyzedFrameId,
+    reason: '문서 레이어 또는 속성이 변경되었습니다. 다시 분석한 뒤 내보내세요.',
+  });
+}
+
+function detachPageListener(): void {
+  if (analyzedPage) {
+    try {
+      analyzedPage.off('nodechange', handlePageNodeChange);
+    } catch {
+      // Ignore if page was already removed.
+    }
+    analyzedPage = null;
+  }
+}
+
+function attachPageListener(page: PageNode): void {
+  if (analyzedPage && analyzedPage.id === page.id) {
+    return;
+  }
+  detachPageListener();
+  analyzedPage = page;
+  page.on('nodechange', handlePageNodeChange);
+}
+
+function makeNonOkReport(
+  analysisId: number,
+  status: 'empty' | 'multiple' | 'not-frame',
+  message: string,
+  selectedNodeType: string | null,
+): SelectionReport {
+  return {
+    analysisId,
+    snapshotHash: null,
+    status,
+    message,
+    selectedNodeType,
+    frameId: null,
+    frameName: null,
+    frameWidth: null,
+    frameHeight: null,
+    frameCanvasX: null,
+    frameCanvasY: null,
+    hasFractionalCanvasOrigin: false,
+    isRootAxisAligned: true,
+    fills: [],
+    mixedFillNodeNames: [],
+    unsupportedImageStrokeNodes: [],
+    stale: false,
+    cleanedTempNodes: cleanedOrphanCount,
+  };
+}
 
 async function analyzeSelection(): Promise<void> {
   const analysisId = ++activeAnalysisId;
-  const selection = figma.currentPage.selection;
+  const page = figma.currentPage;
+  cleanedOrphanCount += cleanupOrphanTempNodes(page);
+  const selection = page.selection;
 
   if (selection.length === 0) {
+    analyzedFrameId = null;
+    notifiedStaleForCurrentAnalysis = false;
+    detachPageListener();
     postToUi({
       type: 'selection-report',
-      report: {
-        status: 'empty',
-        message: '상세페이지 프레임을 하나 선택하세요.',
-        selectedNodeType: null,
-        frameId: null,
-        frameName: null,
-        frameWidth: null,
-        frameHeight: null,
-        frameCanvasX: null,
-        frameCanvasY: null,
-        hasFractionalCanvasOrigin: false,
-        fills: [],
-        mixedFillNodeNames: [],
-      },
+      report: makeNonOkReport(analysisId, 'empty', '상세페이지 프레임을 하나 선택하세요.', null),
     });
     return;
   }
 
   if (selection.length > 1) {
+    analyzedFrameId = null;
+    notifiedStaleForCurrentAnalysis = false;
+    detachPageListener();
     postToUi({
       type: 'selection-report',
-      report: {
-        status: 'multiple',
-        message: '상세페이지 프레임을 하나만 선택하세요.',
-        selectedNodeType: null,
-        frameId: null,
-        frameName: null,
-        frameWidth: null,
-        frameHeight: null,
-        frameCanvasX: null,
-        frameCanvasY: null,
-        hasFractionalCanvasOrigin: false,
-        fills: [],
-        mixedFillNodeNames: [],
-      },
+      report: makeNonOkReport(analysisId, 'multiple', '상세페이지 프레임을 하나만 선택하세요.', null),
     });
     return;
   }
 
   const node = selection[0];
   if (!node || node.type !== 'FRAME') {
+    analyzedFrameId = null;
+    notifiedStaleForCurrentAnalysis = false;
+    detachPageListener();
     postToUi({
       type: 'selection-report',
-      report: {
-        status: 'not-frame',
-        message: '상세페이지 프레임을 하나 선택하세요.',
-        selectedNodeType: node?.type ?? null,
-        frameId: null,
-        frameName: null,
-        frameWidth: null,
-        frameHeight: null,
-        frameCanvasX: null,
-        frameCanvasY: null,
-        hasFractionalCanvasOrigin: false,
-        fills: [],
-        mixedFillNodeNames: [],
-      },
+      report: makeNonOkReport(
+        analysisId,
+        'not-frame',
+        '상세페이지 프레임을 하나 선택하세요.',
+        node?.type ?? null,
+      ),
     });
     return;
   }
@@ -273,78 +182,25 @@ async function analyzeSelection(): Promise<void> {
     Math.abs(canvasX - Math.round(canvasX)) > 1e-4 ||
     Math.abs(canvasY - Math.round(canvasY)) > 1e-4;
 
-  const { candidates, mixedFillNodeNames } = collectVisibleImageFills(node);
-  const uniqueHashes = Array.from(new Set(candidates.map((c) => c.imageHash)));
-
-  interface CachedImageInfo {
-    byteLength: number | null;
-    detectedFormat: DetectedImageFormat | null;
-    gifInspection: AnalyzedImageFill['gifInspection'];
-    readError: string | null;
-  }
-
-  const cache = new Map<string, CachedImageInfo>();
-  await runWithConcurrency(uniqueHashes, IMAGE_READ_CONCURRENCY, async (hash) => {
-    try {
-      const img = figma.getImageByHash(hash);
-      if (!img) {
-        cache.set(hash, {
-          byteLength: null,
-          detectedFormat: null,
-          gifInspection: null,
-          readError: 'figma.getImageByHash()가 null을 반환했습니다.',
-        });
-        return;
-      }
-      const bytes = await img.getBytesAsync();
-      const detectedFormat = detectImageFormat(bytes);
-      const gifInspection = detectedFormat === 'GIF' ? inspectGifBytes(bytes) : null;
-      cache.set(hash, {
-        byteLength: bytes.byteLength,
-        detectedFormat,
-        gifInspection,
-        readError: null,
-      });
-    } catch (err) {
-      cache.set(hash, {
-        byteLength: null,
-        detectedFormat: null,
-        gifInspection: null,
-        readError: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
-
+  const sceneAnalysis = await analyzeFrameScene(node);
   if (analysisId !== activeAnalysisId) {
     return;
   }
 
-  const analyzedFills: AnalyzedImageFill[] = candidates.map((c) => {
-    const info = cache.get(c.imageHash);
-    return {
-      nodeId: c.nodeId,
-      nodeName: c.nodeName,
-      nodeType: c.nodeType,
-      fillIndex: c.fillIndex,
-      imageHash: c.imageHash,
-      scaleMode: c.scaleMode,
-      layerWidth: c.layerWidth,
-      layerHeight: c.layerHeight,
-      localTop: c.localTop,
-      localBottom: c.localBottom,
-      byteLength: info?.byteLength ?? null,
-      detectedFormat: info?.detectedFormat ?? null,
-      gifInspection: info?.gifInspection ?? null,
-      readError: info?.readError ?? null,
-    };
-  });
+  const snapshotHash = computeFrameSnapshotHash(node);
+  analyzedFrameId = node.id;
+  notifiedStaleForCurrentAnalysis = false;
+  attachPageListener(page);
 
+  const gifCount = sceneAnalysis.fills.filter((f) => f.detectedFormat === 'GIF').length;
   const report: SelectionReport = {
+    analysisId,
+    snapshotHash,
     status: 'ok',
     message:
-      analyzedFills.length > 0
-        ? `가시 이미지 채우기 ${analyzedFills.length}건을 감지했습니다.`
-        : '가시 이미지 채우기가 없는 정적 프레임입니다.',
+      sceneAnalysis.fills.length > 0
+        ? `이미지 채우기 ${sceneAnalysis.fills.length}건(자동 감지 GIF ${gifCount}건)을 분석했습니다.`
+        : '가시 이미지 채우기가 없는 정적 프레임입니다. 전체 프레임을 JPG 1장으로 내보낼 수 있습니다.',
     selectedNodeType: node.type,
     frameId: node.id,
     frameName: node.name,
@@ -353,21 +209,225 @@ async function analyzeSelection(): Promise<void> {
     frameCanvasX: canvasX,
     frameCanvasY: canvasY,
     hasFractionalCanvasOrigin,
-    fills: analyzedFills,
-    mixedFillNodeNames,
+    isRootAxisAligned: sceneAnalysis.isRootAxisAligned,
+    fills: sceneAnalysis.fills,
+    mixedFillNodeNames: sceneAnalysis.mixedFillNodeNames,
+    unsupportedImageStrokeNodes: sceneAnalysis.unsupportedImageStrokeNodes,
+    stale: false,
+    cleanedTempNodes: cleanedOrphanCount,
   };
 
   postToUi({ type: 'selection-report', report });
 }
 
+async function runSequentialExport(
+  msg: Extract<UiToMainMessage, { type: 'start-export' }>,
+): Promise<void> {
+  const { jobId, frameId, expectedSnapshotHash, frameWidth, frameHeight, items } = msg;
+
+  if (isExporting) {
+    postToUi({
+      type: 'export-failed',
+      jobId,
+      message: '이미 다른 내보내기 작업이 진행 중입니다.',
+    });
+    return;
+  }
+
+  isExporting = true;
+  activeExportJobId = jobId;
+  let session: JpegRenderSession | null = null;
+
+  try {
+    const targetNode = await figma.getNodeByIdAsync(frameId);
+    if (!targetNode || targetNode.removed || targetNode.type !== 'FRAME') {
+      postToUi({
+        type: 'export-failed',
+        jobId,
+        stale: true,
+        message: '선택한 상세페이지 프레임을 찾을 수 없습니다. 다시 분석해 주세요.',
+      });
+      return;
+    }
+
+    const currentSnapshotHash = computeFrameSnapshotHash(targetNode);
+    if (currentSnapshotHash !== expectedSnapshotHash) {
+      notifiedStaleForCurrentAnalysis = true;
+      postToUi({
+        type: 'export-failed',
+        jobId,
+        stale: true,
+        message: '문서가 변경되어 분석 결과가 최신이 아닙니다. 다시 분석한 뒤 내보내세요.',
+      });
+      await analyzeSelection();
+      return;
+    }
+
+    if (isJobCancelled(jobId)) {
+      postToUi({ type: 'export-cancelled', jobId });
+      return;
+    }
+
+    const hasJpegItems = items.some((item: ExportJobRequestItem) => item.kind === 'jpeg');
+    if (hasJpegItems) {
+      postToUi({
+        type: 'export-progress',
+        jobId,
+        currentIndex: 0,
+        total: items.length,
+        filename: items[0]?.filename ?? '',
+        stage: 'preparing',
+      });
+      session = await createJpegRenderSession(targetNode, jobId, frameWidth, frameHeight);
+    }
+
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item) {
+        continue;
+      }
+
+      if (isJobCancelled(jobId)) {
+        postToUi({ type: 'export-cancelled', jobId });
+        return;
+      }
+
+      if (item.kind === 'gif') {
+        if (item.sourceKind === 'manual') {
+          // UI already holds the validated manual GIF file bytes.
+          continue;
+        }
+
+        postToUi({
+          type: 'export-progress',
+          jobId,
+          currentIndex: i + 1,
+          total: items.length,
+          filename: item.filename,
+          stage: 'reading-gif',
+        });
+
+        const image = figma.getImageByHash(item.imageHash);
+        if (!image) {
+          postToUi({
+            type: 'export-failed',
+            jobId,
+            filename: item.filename,
+            message: `“${item.nodeName}”의 GIF 이미지를 읽을 수 없습니다(getImageByHash null). 원본 파일을 직접 지정하세요.`,
+          });
+          return;
+        }
+
+        const bytes = await image.getBytesAsync();
+        if (isJobCancelled(jobId)) {
+          postToUi({ type: 'export-cancelled', jobId });
+          return;
+        }
+
+        if (!isGifSignature(bytes)) {
+          postToUi({
+            type: 'export-failed',
+            jobId,
+            filename: item.filename,
+            message: `“${item.nodeName}”에서 추출한 바이트가 GIF 시그니처가 아닙니다. 원본 파일을 직접 지정하세요.`,
+          });
+          return;
+        }
+
+        postToUi({
+          type: 'export-item-ready',
+          jobId,
+          index: item.index,
+          filename: item.filename,
+          kind: 'gif',
+          width: frameWidth,
+          height: 0,
+          bytes,
+        });
+        await waitForItemAck(jobId, item.index);
+      } else {
+        if (!session) {
+          throw new Error('JPEG 렌더 세션이 초기화되지 않았습니다.');
+        }
+
+        postToUi({
+          type: 'export-progress',
+          jobId,
+          currentIndex: i + 1,
+          total: items.length,
+          filename: item.filename,
+          stage: 'rendering',
+        });
+
+        const bytes = await session.renderSegment(item.top, item.bottom);
+        if (isJobCancelled(jobId)) {
+          postToUi({ type: 'export-cancelled', jobId });
+          return;
+        }
+
+        postToUi({
+          type: 'export-item-ready',
+          jobId,
+          index: item.index,
+          filename: item.filename,
+          kind: 'jpeg',
+          width: item.width,
+          height: item.height,
+          bytes,
+        });
+        await waitForItemAck(jobId, item.index);
+      }
+
+      if (isJobCancelled(jobId)) {
+        postToUi({ type: 'export-cancelled', jobId });
+        return;
+      }
+    }
+
+    postToUi({ type: 'export-complete', jobId });
+  } catch (err) {
+    if (isJobCancelled(jobId)) {
+      postToUi({ type: 'export-cancelled', jobId });
+      return;
+    }
+    postToUi({
+      type: 'export-failed',
+      jobId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    session?.dispose();
+    cleanupActiveTempNodesSync();
+    resolvePendingAckIfMatch(jobId);
+    if (activeExportJobId === jobId) {
+      activeExportJobId = null;
+    }
+    isExporting = false;
+  }
+}
+
+cleanedOrphanCount = cleanupOrphanTempNodes(figma.currentPage);
+
 figma.showUI(__html__, {
-  width: 420,
-  height: 640,
+  width: 440,
+  height: 680,
   themeColors: true,
 });
 
 figma.on('selectionchange', () => {
+  if (isExporting) {
+    return;
+  }
   void analyzeSelection();
+});
+
+figma.on('close', () => {
+  if (activeExportJobId) {
+    cancelledJobIds.add(activeExportJobId);
+    resolvePendingAckIfMatch(activeExportJobId);
+  }
+  detachPageListener();
+  cleanupActiveTempNodesSync();
 });
 
 figma.ui.onmessage = async (rawMsg: unknown) => {
@@ -382,6 +442,13 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
       case 'analyze-selection':
         await analyzeSelection();
         break;
+      case 'focus-node': {
+        const target = await figma.getNodeByIdAsync(msg.nodeId);
+        if (target && !target.removed && 'absoluteBoundingBox' in target) {
+          figma.viewport.scrollAndZoomIntoView([target as SceneNode]);
+        }
+        break;
+      }
       case 'create-t01-fixtures': {
         const created = await createT01Fixtures();
         postToUi({
@@ -425,6 +492,16 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
         }
         break;
       }
+      case 'start-export':
+        await runSequentialExport(msg);
+        break;
+      case 'export-item-ack':
+        resolvePendingAckIfMatch(msg.jobId, msg.index);
+        break;
+      case 'cancel-export':
+        cancelledJobIds.add(msg.jobId);
+        resolvePendingAckIfMatch(msg.jobId);
+        break;
     }
   } catch (err) {
     postToUi({

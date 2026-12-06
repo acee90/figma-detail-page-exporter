@@ -1,0 +1,706 @@
+import type { GifInspectionResult, GifTransparencyIssue } from './gif';
+import { sanitizeZipFilename } from './zip';
+
+export const COORD_EPSILON = 1e-4;
+export const MAX_FRAME_WIDTH = 16_000;
+export const MAX_VERIFIED_JPEG_HEIGHT = 16_000;
+export const MAX_JPEG_PIXEL_AREA = 32_000_000;
+export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
+
+export type GifSourceKind = 'auto' | 'manual';
+
+export interface GifPlacementInput {
+  sourceKey: string;
+  nodeId: string;
+  nodeName: string;
+  nodeType: string;
+  fillIndex: number;
+  imageHash: string;
+  sourceKind: GifSourceKind;
+  manualFileName: string | null;
+  hasNonAxisAlignedTransform: boolean;
+  localLeft: number;
+  localTop: number;
+  localRight: number;
+  localBottom: number;
+  isSupportedNodeType: boolean;
+  hasVisibleChildren: boolean;
+  hasCornerRadius: boolean;
+  hasVisibleStroke: boolean;
+  hasVisibleEffects: boolean;
+  hasUnsupportedBlendOrOpacity: boolean;
+  hasMaskIssue: boolean;
+  isClippedByAncestor: boolean;
+  hasMultipleImageFills: boolean;
+  hasVisibleFillAboveGif: boolean;
+  scaleMode: string;
+  hasImageRotationOrFilters: boolean;
+  hasUnsupportedImageStroke: boolean;
+  occludingLayerNames: readonly string[];
+  gifInspection: GifInspectionResult | null;
+  readError: string | null;
+}
+
+export interface PlanIssue {
+  severity: 'error' | 'warning';
+  code: string;
+  nodeId: string | null;
+  nodeName: string | null;
+  sourceKey: string | null;
+  message: string;
+  canManualMatch?: boolean;
+}
+
+export type ExportPlanItem =
+  | {
+      kind: 'jpeg';
+      index: number;
+      filename: string;
+      width: number;
+      height: number;
+      top: number;
+      bottom: number;
+      warnings: string[];
+      autoSplitByLimit: boolean;
+    }
+  | {
+      kind: 'gif';
+      index: number;
+      filename: string;
+      width: number;
+      height: number;
+      top: number;
+      bottom: number;
+      warnings: string[];
+      gifWidth: number;
+      gifHeight: number;
+      sourceKey: string;
+      nodeId: string;
+      nodeName: string;
+      fillIndex: number;
+      imageHash: string;
+      sourceKind: GifSourceKind;
+      manualFileName: string | null;
+    };
+
+export interface ExportPlanInput {
+  frameName: string;
+  frameWidth: number;
+  frameHeight: number;
+  isRootAxisAligned: boolean;
+  gifCandidates: readonly GifPlacementInput[];
+  unsupportedImageStrokeNodes?: readonly string[];
+  maxStaticHeight: number | null;
+  verifiedMaxJpegHeight?: number;
+  unconfirmedManualSourceKeys?: readonly string[];
+}
+
+export interface ExportPlan {
+  canExport: boolean;
+  zipFilename: string;
+  frameWidth: number;
+  frameHeight: number;
+  verifiedMaxJpegHeight: number;
+  effectiveMaxJpegHeight: number;
+  userMaxStaticHeight: number | null;
+  autoSplitOccurred: boolean;
+  items: ExportPlanItem[];
+  errors: PlanIssue[];
+  warnings: PlanIssue[];
+}
+
+interface ValidatedGifInterval {
+  candidate: GifPlacementInput;
+  top: number;
+  bottom: number;
+  gifWidth: number;
+  gifHeight: number;
+  warnings: string[];
+}
+
+function isNearInteger(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value - Math.round(value)) <= COORD_EPSILON;
+}
+
+function describeTransparencyIssue(issue: GifTransparencyIssue): string {
+  switch (issue) {
+    case 'partial-first-frame':
+      return '첫 프레임이 논리 화면 전체를 덮지 않는 투명 GIF입니다.';
+    case 'first-frame-transparent-flag':
+      return '첫 프레임에 투명 플래그가 설정된 투명 GIF입니다.';
+    case 'disposal2-background-exposure':
+      return 'disposal method = 2로 배경이 노출되는 투명 GIF입니다.';
+  }
+}
+
+/**
+ * Returns the maximum verified JPEG height (in px) for the given frame width.
+ */
+export function getVerifiedMaxJpegHeight(frameWidth: number): number {
+  if (!Number.isFinite(frameWidth) || frameWidth <= 0 || frameWidth > MAX_FRAME_WIDTH) {
+    return 0;
+  }
+  return Math.min(MAX_VERIFIED_JPEG_HEIGHT, Math.floor(MAX_JPEG_PIXEL_AREA / frameWidth));
+}
+
+/**
+ * Validates all GIF placements and computes an ordered, contiguous [0, H) export plan.
+ */
+export function buildExportPlan(input: ExportPlanInput): ExportPlan {
+  const zipFilename = sanitizeZipFilename(input.frameName);
+  const errors: PlanIssue[] = [];
+  const warnings: PlanIssue[] = [];
+  const unconfirmedSet = new Set(input.unconfirmedManualSourceKeys ?? []);
+
+  const pushError = (
+    code: string,
+    nodeId: string | null,
+    nodeName: string | null,
+    sourceKey: string | null,
+    message: string,
+    canManualMatch = false,
+  ): void => {
+    errors.push({
+      severity: 'error',
+      code,
+      nodeId,
+      nodeName,
+      sourceKey,
+      message,
+      ...(canManualMatch ? { canManualMatch: true } : {}),
+    });
+  };
+
+  const pushWarning = (
+    code: string,
+    nodeId: string | null,
+    nodeName: string | null,
+    sourceKey: string | null,
+    message: string,
+  ): void => {
+    warnings.push({
+      severity: 'warning',
+      code,
+      nodeId,
+      nodeName,
+      sourceKey,
+      message,
+    });
+  };
+
+  const frameWidth = Math.round(input.frameWidth);
+  const frameHeight = Math.round(input.frameHeight);
+  const computedVerifiedMax = input.verifiedMaxJpegHeight ?? getVerifiedMaxJpegHeight(frameWidth);
+  const verifiedMaxJpegHeight = Math.max(0, Math.floor(computedVerifiedMax));
+
+  let rootValid = true;
+  if (!input.isRootAxisAligned) {
+    rootValid = false;
+    pushError(
+      'root-non-axis-aligned',
+      null,
+      input.frameName,
+      null,
+      '루트 상세페이지 프레임이 회전·기울임·반전되어 있습니다. 축에 정렬된 프레임을 선택하세요.',
+    );
+  }
+  if (!isNearInteger(input.frameWidth) || !isNearInteger(input.frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
+    rootValid = false;
+    pushError(
+      'root-invalid-dimensions',
+      null,
+      input.frameName,
+      null,
+      `루트 프레임 크기(${input.frameWidth}×${input.frameHeight})는 양의 정수 픽셀이어야 합니다.`,
+    );
+  }
+  if (rootValid && verifiedMaxJpegHeight < 1) {
+    rootValid = false;
+    pushError(
+      'root-width-exceeds-limit',
+      null,
+      input.frameName,
+      null,
+      `프레임 너비(${frameWidth} px)가 렌더러 검증 상한(${MAX_FRAME_WIDTH.toLocaleString('en-US')} px)을 초과해 JPEG를 생성할 수 없습니다.`,
+    );
+  }
+
+  let effectiveMaxJpegHeight = verifiedMaxJpegHeight;
+  if (input.maxStaticHeight !== null) {
+    if (!Number.isInteger(input.maxStaticHeight) || input.maxStaticHeight < 1) {
+      pushError(
+        'invalid-max-static-height',
+        null,
+        null,
+        null,
+        '정적 구간 최대 높이는 1 이상의 정수 픽셀이어야 합니다.',
+      );
+    } else if (verifiedMaxJpegHeight >= 1) {
+      if (input.maxStaticHeight > verifiedMaxJpegHeight) {
+        pushWarning(
+          'max-static-height-capped',
+          null,
+          null,
+          null,
+          `요청한 최대 높이(${input.maxStaticHeight.toLocaleString('en-US')} px)가 현재 폭의 렌더러 검증 상한(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)을 넘어 유효 상한으로 제한됩니다.`,
+        );
+      }
+      effectiveMaxJpegHeight = Math.min(input.maxStaticHeight, verifiedMaxJpegHeight);
+    }
+  }
+
+  for (const strokeNodeName of input.unsupportedImageStrokeNodes ?? []) {
+    pushError(
+      'unsupported-image-stroke',
+      null,
+      strokeNodeName,
+      null,
+      `“${strokeNodeName}”에 이미지 선(stroke)으로 GIF가 포함되어 있습니다. 첫 버전에서는 선(stroke) GIF를 지원하지 않습니다.`,
+    );
+  }
+
+  const validGifs: ValidatedGifInterval[] = [];
+
+  for (const candidate of input.gifCandidates) {
+    let candidateOk = true;
+    const itemWarnings: string[] = [];
+
+    if (unconfirmedSet.has(candidate.sourceKey)) {
+      candidateOk = false;
+      pushError(
+        'manual-match-unconfirmed',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”에 직접 지정한 GIF 매칭을 확인해 주세요.`,
+      );
+    }
+
+    if (candidate.readError !== null) {
+      candidateOk = false;
+      pushError(
+        'gif-read-failed',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 GIF를 불러올 수 없습니다. 원본 파일을 직접 지정하세요. (${candidate.readError})`,
+        true,
+      );
+    } else if (!candidate.gifInspection || !candidate.gifInspection.ok) {
+      candidateOk = false;
+      const detail = candidate.gifInspection && !candidate.gifInspection.ok
+        ? candidate.gifInspection.detail
+        : '유효한 GIF 데이터를 확인할 수 없습니다.';
+      pushError(
+        'gif-invalid-container',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 GIF 파일을 해석할 수 없습니다. 원본 파일을 직접 지정하세요. (${detail})`,
+        true,
+      );
+    } else if (candidate.gifInspection.transparencyIssue !== null) {
+      candidateOk = false;
+      pushError(
+        'gif-transparent',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”은 ${describeTransparencyIssue(candidate.gifInspection.transparencyIssue)} 불투명 GIF만 지원합니다.`,
+      );
+    }
+
+    if (!candidate.isSupportedNodeType || candidate.hasVisibleChildren) {
+      candidateOk = false;
+      pushError(
+        'gif-unsupported-node-type',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”(${candidate.nodeType})은 지원하지 않는 GIF 레이어입니다. 자식이 없는 RECTANGLE 또는 FRAME만 지원합니다.`,
+      );
+    }
+
+    if (candidate.hasCornerRadius) {
+      candidateOk = false;
+      pushError(
+        'gif-corner-radius',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상에 둥근 모서리(cornerRadius)가 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasVisibleStroke) {
+      candidateOk = false;
+      pushError(
+        'gif-visible-stroke',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상에 보이는 선(stroke)이 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasVisibleEffects) {
+      candidateOk = false;
+      pushError(
+        'gif-visible-effects',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상에 효과(그림자/블러)가 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasUnsupportedBlendOrOpacity) {
+      candidateOk = false;
+      pushError(
+        'gif-blend-or-opacity',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상의 투명도(<100%) 또는 비표준 블렌딩 모드는 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasMaskIssue) {
+      candidateOk = false;
+      pushError(
+        'gif-mask',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상이 마스크(isMask)의 영향을 받아 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.isClippedByAncestor) {
+      candidateOk = false;
+      pushError(
+        'gif-clipped-by-ancestor',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”이 상위 프레임 클리핑 영역에 의해 잘려 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasMultipleImageFills) {
+      candidateOk = false;
+      pushError(
+        'gif-multiple-image-fills',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”에 가시 IMAGE 채우기가 2개 이상 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasVisibleFillAboveGif) {
+      candidateOk = false;
+      pushError(
+        'gif-fill-above',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 GIF 채우기 위에 다른 가시 채우기([IMAGE, SOLID] 등)가 덮여 있어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.scaleMode !== 'FILL' && candidate.scaleMode !== 'FIT' && candidate.scaleMode !== 'CROP') {
+      candidateOk = false;
+      pushError(
+        'gif-unsupported-scale-mode',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 이미지 채우기 모드(${candidate.scaleMode})는 지원하지 않습니다. FILL, FIT 또는 CROP으로 설정하세요.`,
+      );
+    } else if (candidate.scaleMode === 'CROP') {
+      const msg = `“${candidate.nodeName}”의 채우기 모드가 CROP입니다. 원본 GIF 바이트는 크롭 없이 그대로 저장됩니다.`;
+      itemWarnings.push(msg);
+      pushWarning('gif-crop-mode', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
+    }
+
+    if (candidate.hasImageRotationOrFilters) {
+      candidateOk = false;
+      pushError(
+        'gif-image-transform-or-filter',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 이미지 채우기에 회전 또는 필터가 적용되어 지원하지 않습니다.`,
+      );
+    }
+
+    if (candidate.hasUnsupportedImageStroke) {
+      candidateOk = false;
+      pushError(
+        'gif-image-stroke',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”에 지원하지 않는 이미지 선(stroke)이 있습니다.`,
+      );
+    }
+
+    if (candidate.hasNonAxisAlignedTransform) {
+      candidateOk = false;
+      pushError(
+        'gif-non-axis-aligned',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 또는 상위 조상이 회전·반전·기울임되어 있어 지원하지 않습니다.`,
+      );
+    }
+
+    const layerWidth = candidate.localRight - candidate.localLeft;
+    const isFullWidth =
+      rootValid &&
+      Math.abs(candidate.localLeft) <= COORD_EPSILON &&
+      Math.abs(candidate.localRight - frameWidth) <= COORD_EPSILON;
+    const isIntegerVertical =
+      isNearInteger(candidate.localTop) && isNearInteger(candidate.localBottom);
+    const roundedTop = Math.round(candidate.localTop);
+    const roundedBottom = Math.round(candidate.localBottom);
+    const isInsideFrame =
+      rootValid && roundedTop >= 0 && roundedBottom > roundedTop && roundedBottom <= frameHeight;
+
+    if (rootValid && !isFullWidth) {
+      candidateOk = false;
+      pushError(
+        'gif-not-full-width',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 가로 배치(X=${candidate.localLeft.toFixed(1)}..${candidate.localRight.toFixed(1)}, 폭 ${layerWidth.toFixed(1)} px)가 프레임 전체 폭(${frameWidth} px)과 일치하지 않습니다.`,
+      );
+    }
+
+    if (!isIntegerVertical) {
+      const msg = `“${candidate.nodeName}”의 소수점 Y 좌표(${candidate.localTop.toFixed(2)}..${candidate.localBottom.toFixed(2)})를 정수(${roundedTop}..${roundedBottom})로 반올림해 분할합니다.`;
+      itemWarnings.push(msg);
+      pushWarning(
+        'gif-fractional-vertical-rounded',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        msg,
+      );
+    }
+
+    if (rootValid && !isInsideFrame) {
+      candidateOk = false;
+      pushError(
+        'gif-out-of-frame-bounds',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”의 Y 구간([${roundedTop}, ${roundedBottom}))이 프레임 높이([0, ${frameHeight}))를 벗어납니다.`,
+      );
+    }
+
+    const roundedLayerHeight = roundedBottom - roundedTop;
+    if (candidate.gifInspection && candidate.gifInspection.ok && isFullWidth && roundedLayerHeight > 0) {
+      const gifW = candidate.gifInspection.width;
+      const gifH = candidate.gifInspection.height;
+      const intLayerW = frameWidth;
+      const intLayerH = roundedLayerHeight;
+
+      if (intLayerW !== gifW || intLayerH !== gifH) {
+        const msg = `“${candidate.nodeName}” 크기(${intLayerW}×${intLayerH} px)가 원본 GIF(${gifW}×${gifH} px)와 다릅니다. 원본 GIF 바이트를 리사이즈 없이 그대로 저장하므로 게시처 표시 크기를 확인하세요.`;
+        itemWarnings.push(msg);
+        pushWarning('gif-size-mismatch', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
+      }
+    }
+
+    if (candidate.occludingLayerNames.length > 0) {
+      candidateOk = false;
+      pushError(
+        'gif-occluded-by-foreground',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}” 위를 다른 레이어(${candidate.occludingLayerNames.join(', ')})가 가리고 있습니다.`,
+      );
+    }
+
+    if (
+      candidateOk &&
+      candidate.gifInspection &&
+      candidate.gifInspection.ok &&
+      isFullWidth &&
+      isInsideFrame
+    ) {
+      validGifs.push({
+        candidate,
+        top: roundedTop,
+        bottom: roundedBottom,
+        gifWidth: candidate.gifInspection.width,
+        gifHeight: candidate.gifInspection.height,
+        warnings: itemWarnings,
+      });
+    }
+  }
+
+  validGifs.sort((a, b) => (a.top !== b.top ? a.top - b.top : a.bottom - b.bottom));
+
+  for (let i = 1; i < validGifs.length; i += 1) {
+    const prev = validGifs[i - 1];
+    const curr = validGifs[i];
+    if (prev && curr && prev.bottom > curr.top) {
+      pushError(
+        'gif-overlapping-y',
+        curr.candidate.nodeId,
+        curr.candidate.nodeName,
+        curr.candidate.sourceKey,
+        `GIF 레이어 “${prev.candidate.nodeName}”([${prev.top}, ${prev.bottom}))과 “${curr.candidate.nodeName}”([${curr.top}, ${curr.bottom}))의 Y 구간이 겹칩니다.`,
+      );
+    }
+  }
+
+  if (!rootValid || effectiveMaxJpegHeight < 1 || errors.length > 0) {
+    return {
+      canExport: false,
+      zipFilename,
+      frameWidth: Math.max(0, frameWidth),
+      frameHeight: Math.max(0, frameHeight),
+      verifiedMaxJpegHeight,
+      effectiveMaxJpegHeight: Math.max(0, effectiveMaxJpegHeight),
+      userMaxStaticHeight: input.maxStaticHeight,
+      autoSplitOccurred: false,
+      items: [],
+      errors,
+      warnings,
+    };
+  }
+
+  const rawItems: Array<
+    | Omit<Extract<ExportPlanItem, { kind: 'jpeg' }>, 'index' | 'filename'>
+    | Omit<Extract<ExportPlanItem, { kind: 'gif' }>, 'index' | 'filename'>
+  > = [];
+
+  let autoSplitOccurred = false;
+  const userCapAllowsAutoSplitNotice =
+    input.maxStaticHeight === null || input.maxStaticHeight > verifiedMaxJpegHeight;
+
+  const pushStaticSpan = (start: number, end: number): void => {
+    if (end <= start) {
+      return;
+    }
+    const spanHeight = end - start;
+    const hitVerifiedLimit = spanHeight > verifiedMaxJpegHeight && userCapAllowsAutoSplitNotice;
+    if (hitVerifiedLimit) {
+      autoSplitOccurred = true;
+    }
+
+    let pos = start;
+    while (pos < end) {
+      const chunkEnd = Math.min(pos + effectiveMaxJpegHeight, end);
+      const chunkWarnings: string[] = [];
+      if (hitVerifiedLimit) {
+        chunkWarnings.push(
+          `렌더러 검증 최대 높이(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)에 따라 정적 구간을 자동 분할했습니다.`,
+        );
+      }
+      rawItems.push({
+        kind: 'jpeg',
+        width: frameWidth,
+        height: chunkEnd - pos,
+        top: pos,
+        bottom: chunkEnd,
+        warnings: chunkWarnings,
+        autoSplitByLimit: hitVerifiedLimit,
+      });
+      pos = chunkEnd;
+    }
+  };
+
+  let cursor = 0;
+  for (const gif of validGifs) {
+    pushStaticSpan(cursor, gif.top);
+    rawItems.push({
+      kind: 'gif',
+      width: frameWidth,
+      height: gif.bottom - gif.top,
+      top: gif.top,
+      bottom: gif.bottom,
+      warnings: gif.warnings,
+      gifWidth: gif.gifWidth,
+      gifHeight: gif.gifHeight,
+      sourceKey: gif.candidate.sourceKey,
+      nodeId: gif.candidate.nodeId,
+      nodeName: gif.candidate.nodeName,
+      fillIndex: gif.candidate.fillIndex,
+      imageHash: gif.candidate.imageHash,
+      sourceKind: gif.candidate.sourceKind,
+      manualFileName: gif.candidate.manualFileName,
+    });
+    cursor = gif.bottom;
+  }
+  pushStaticSpan(cursor, frameHeight);
+
+  if (autoSplitOccurred) {
+    pushWarning(
+      'auto-split-by-verified-limit',
+      null,
+      null,
+      null,
+      `긴 정적 구간이 현재 폭(${frameWidth} px)의 렌더러 검증 상한(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)을 초과하여 자동으로 여러 장의 JPG로 분할됩니다.`,
+    );
+  }
+
+  const digits = Math.max(2, String(rawItems.length).length);
+  const items: ExportPlanItem[] = rawItems.map((item, idx) => {
+    const index = idx + 1;
+    const ext = item.kind === 'gif' ? 'gif' : 'jpg';
+    const filename = `export-${String(index).padStart(digits, '0')}.${ext}`;
+    return {
+      ...item,
+      index,
+      filename,
+    };
+  });
+
+  // Cover invariant sanity check
+  let expectedCursor = 0;
+  for (const item of items) {
+    if (item.top !== expectedCursor || item.bottom <= item.top || item.height !== item.bottom - item.top) {
+      pushError(
+        'plan-cover-invariant-failed',
+        null,
+        null,
+        null,
+        '내부 분할 계획 연속성 검증에 실패했습니다.',
+      );
+      break;
+    }
+    expectedCursor = item.bottom;
+  }
+  if (errors.length === 0 && expectedCursor !== frameHeight) {
+    pushError(
+      'plan-cover-incomplete',
+      null,
+      null,
+      null,
+      '내부 분할 계획이 프레임 전체 높이를 덮지 못했습니다.',
+    );
+  }
+
+  return {
+    canExport: errors.length === 0 && items.length > 0,
+    zipFilename,
+    frameWidth,
+    frameHeight,
+    verifiedMaxJpegHeight,
+    effectiveMaxJpegHeight,
+    userMaxStaticHeight: input.maxStaticHeight,
+    autoSplitOccurred,
+    items: errors.length === 0 ? items : [],
+    errors,
+    warnings,
+  };
+}

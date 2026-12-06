@@ -1,8 +1,10 @@
 import type { GifInspectionResult } from './gif';
+import type { GifSourceKind } from './planner';
 
 export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
 
 export interface AnalyzedImageFill {
+  sourceKey: string;
   nodeId: string;
   nodeName: string;
   nodeType: string;
@@ -11,8 +13,24 @@ export interface AnalyzedImageFill {
   scaleMode: string;
   layerWidth: number;
   layerHeight: number;
+  localLeft: number;
   localTop: number;
+  localRight: number;
   localBottom: number;
+  hasNonAxisAlignedTransform: boolean;
+  isSupportedNodeType: boolean;
+  hasVisibleChildren: boolean;
+  hasCornerRadius: boolean;
+  hasVisibleStroke: boolean;
+  hasVisibleEffects: boolean;
+  hasUnsupportedBlendOrOpacity: boolean;
+  hasMaskIssue: boolean;
+  isClippedByAncestor: boolean;
+  hasMultipleImageFills: boolean;
+  hasVisibleFillAboveGif: boolean;
+  hasImageRotationOrFilters: boolean;
+  hasUnsupportedImageStroke: boolean;
+  occludingLayerNames: string[];
   byteLength: number | null;
   detectedFormat: DetectedImageFormat | null;
   gifInspection: GifInspectionResult | null;
@@ -20,6 +38,8 @@ export interface AnalyzedImageFill {
 }
 
 export interface SelectionReport {
+  analysisId: number;
+  snapshotHash: string | null;
   status: 'empty' | 'multiple' | 'not-frame' | 'ok';
   message: string;
   selectedNodeType: string | null;
@@ -30,18 +50,56 @@ export interface SelectionReport {
   frameCanvasX: number | null;
   frameCanvasY: number | null;
   hasFractionalCanvasOrigin: boolean;
+  isRootAxisAligned: boolean;
   fills: AnalyzedImageFill[];
   mixedFillNodeNames: string[];
+  unsupportedImageStrokeNodes: string[];
+  stale: boolean;
+  cleanedTempNodes: number;
 }
+
+export type ExportJobRequestItem =
+  | {
+      kind: 'jpeg';
+      index: number;
+      filename: string;
+      top: number;
+      bottom: number;
+      width: number;
+      height: number;
+    }
+  | {
+      kind: 'gif';
+      index: number;
+      filename: string;
+      sourceKey: string;
+      imageHash: string;
+      nodeName: string;
+      sourceKind: GifSourceKind;
+    };
 
 export type UiToMainMessage =
   | { type: 'ready' }
   | { type: 'analyze-selection' }
   | { type: 'create-t01-fixtures' }
-  | { type: 'request-image-bytes'; imageHash: string; nodeName: string };
+  | { type: 'request-image-bytes'; imageHash: string; nodeName: string }
+  | { type: 'focus-node'; nodeId: string }
+  | {
+      type: 'start-export';
+      jobId: string;
+      analysisId: number;
+      frameId: string;
+      expectedSnapshotHash: string;
+      frameWidth: number;
+      frameHeight: number;
+      items: ExportJobRequestItem[];
+    }
+  | { type: 'export-item-ack'; jobId: string; index: number }
+  | { type: 'cancel-export'; jobId: string };
 
 export type MainToUiMessage =
   | { type: 'selection-report'; report: SelectionReport }
+  | { type: 'analysis-stale'; frameId: string; reason: string }
   | {
       type: 'image-bytes-response';
       imageHash: string;
@@ -54,5 +112,32 @@ export type MainToUiMessage =
       pageName: string;
       frames: string[];
       warnings: string[];
+    }
+  | {
+      type: 'export-progress';
+      jobId: string;
+      currentIndex: number;
+      total: number;
+      filename: string;
+      stage: 'preparing' | 'rendering' | 'reading-gif';
+    }
+  | {
+      type: 'export-item-ready';
+      jobId: string;
+      index: number;
+      filename: string;
+      kind: 'jpeg' | 'gif';
+      width: number;
+      height: number;
+      bytes: Uint8Array;
+    }
+  | { type: 'export-complete'; jobId: string }
+  | { type: 'export-cancelled'; jobId: string }
+  | {
+      type: 'export-failed';
+      jobId: string;
+      message: string;
+      filename?: string;
+      stale?: boolean;
     }
   | { type: 'error'; message: string };

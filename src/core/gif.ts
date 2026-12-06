@@ -99,10 +99,131 @@ export function isGifSignature(bytes: Uint8Array): GifSignature | null {
   return null;
 }
 
+function frameUsesTransparentIndex(
+  bytes: Uint8Array,
+  lzwOffset: number,
+  transparentIndex: number,
+): boolean {
+  if (lzwOffset >= bytes.length) {
+    return true;
+  }
+  const minCodeSize = u8(bytes, lzwOffset);
+  if (minCodeSize < 1 || minCodeSize > 8) {
+    return true;
+  }
+
+  const clearCode = 1 << minCodeSize;
+  const eoiCode = clearCode + 1;
+  const maxTableSize = 4096;
+
+  const firstPixel = new Uint8Array(maxTableSize);
+  const containsTransparent = new Uint8Array(maxTableSize);
+
+  const resetTable = (): { codeSize: number; nextCode: number } => {
+    for (let i = 0; i < clearCode; i += 1) {
+      firstPixel[i] = i;
+      containsTransparent[i] = i === transparentIndex ? 1 : 0;
+    }
+    return {
+      codeSize: minCodeSize + 1,
+      nextCode: eoiCode + 1,
+    };
+  };
+
+  let { codeSize, nextCode } = resetTable();
+  let prevCode = -1;
+
+  let blockOffset = lzwOffset + 1;
+  let blockRemaining = 0;
+  let bitBuffer = 0;
+  let bitCount = 0;
+
+  const readCode = (): number | null => {
+    while (bitCount < codeSize) {
+      if (blockRemaining === 0) {
+        if (blockOffset >= bytes.length) {
+          return null;
+        }
+        blockRemaining = u8(bytes, blockOffset);
+        blockOffset += 1;
+        if (blockRemaining === 0) {
+          return null;
+        }
+      }
+      if (blockOffset >= bytes.length) {
+        return null;
+      }
+      bitBuffer |= u8(bytes, blockOffset) << bitCount;
+      blockOffset += 1;
+      blockRemaining -= 1;
+      bitCount += 8;
+    }
+    const mask = (1 << codeSize) - 1;
+    const code = bitBuffer & mask;
+    bitBuffer >>>= codeSize;
+    bitCount -= codeSize;
+    return code;
+  };
+
+  while (true) {
+    const code = readCode();
+    if (code === null || code === eoiCode) {
+      break;
+    }
+    if (code === clearCode) {
+      ({ codeSize, nextCode } = resetTable());
+      prevCode = -1;
+      continue;
+    }
+
+    if (prevCode === -1) {
+      if (code >= clearCode || containsTransparent[code] === 1) {
+        return true;
+      }
+      prevCode = code;
+      continue;
+    }
+
+    let currentFirst = 0;
+    let currentHasTransparent = 0;
+
+    if (code < nextCode) {
+      currentFirst = firstPixel[code] ?? 0;
+      currentHasTransparent = containsTransparent[code] ?? 0;
+    } else if (code === nextCode) {
+      currentFirst = firstPixel[prevCode] ?? 0;
+      currentHasTransparent =
+        (containsTransparent[prevCode] ?? 0) === 1 || currentFirst === transparentIndex ? 1 : 0;
+    } else {
+      return true;
+    }
+
+    if (currentHasTransparent === 1) {
+      return true;
+    }
+
+    if (nextCode < maxTableSize) {
+      firstPixel[nextCode] = firstPixel[prevCode] ?? 0;
+      containsTransparent[nextCode] =
+        (containsTransparent[prevCode] ?? 0) === 1 || currentFirst === transparentIndex ? 1 : 0;
+      nextCode += 1;
+      if (nextCode === 1 << codeSize && codeSize < 12) {
+        codeSize += 1;
+      }
+    }
+
+    prevCode = code;
+  }
+
+  return false;
+}
+
 function detectTransparencyIssue(
+  bytes: Uint8Array,
   width: number,
   height: number,
   frames: readonly GifFrameInfo[],
+  firstLzwOffset: number,
 ): GifTransparencyIssue | null {
   const first = frames[0];
   if (!first) {
@@ -113,7 +234,10 @@ function detectTransparencyIssue(
     return 'partial-first-frame';
   }
 
-  if (first.transparentColorFlag) {
+  if (
+    first.transparentColorFlag &&
+    frameUsesTransparentIndex(bytes, firstLzwOffset, first.transparentColorIndex)
+  ) {
     return 'first-frame-transparent-flag';
   }
 
@@ -188,6 +312,7 @@ export function inspectGifBytes(bytes: Uint8Array): GifInspectionResult {
   }
 
   const frames: GifFrameInfo[] = [];
+  let firstLzwOffset = -1;
   let pendingGce: PendingGce | null = null;
   let loopCount: number | null = null;
   let hasTrailer = false;
@@ -249,6 +374,9 @@ export function inspectGifBytes(bytes: Uint8Array): GifInspectionResult {
           error: 'truncated',
           detail: 'LZW 최소 코드 크기 바이트가 누락되었습니다.',
         };
+      }
+      if (frames.length === 0) {
+        firstLzwOffset = offset;
       }
       offset += 1; // LZW minimum code size
 
@@ -457,6 +585,6 @@ export function inspectGifBytes(bytes: Uint8Array): GifInspectionResult {
     frameCount: frames.length,
     loopCount,
     frames,
-    transparencyIssue: detectTransparencyIssue(width, height, frames),
+    transparencyIssue: detectTransparencyIssue(bytes, width, height, frames, firstLzwOffset),
   };
 }

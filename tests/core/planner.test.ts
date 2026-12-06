@@ -1,0 +1,359 @@
+import { describe, expect, it } from 'vitest';
+import type { GifInspectionResult } from '../../src/core/gif';
+import {
+  buildExportPlan,
+  getVerifiedMaxJpegHeight,
+  type GifPlacementInput,
+} from '../../src/core/planner';
+
+function okGif(width = 860, height = 480): GifInspectionResult {
+  return {
+    ok: true,
+    signature: 'GIF89a',
+    width,
+    height,
+    frameCount: 2,
+    loopCount: 0,
+    frames: [
+      {
+        index: 0,
+        left: 0,
+        top: 0,
+        width,
+        height,
+        disposalMethod: 0,
+        transparentColorFlag: false,
+        transparentColorIndex: 0,
+        delayCs: 10,
+      },
+      {
+        index: 1,
+        left: 0,
+        top: 0,
+        width,
+        height,
+        disposalMethod: 0,
+        transparentColorFlag: true,
+        transparentColorIndex: 0,
+        delayCs: 10,
+      },
+    ],
+    transparencyIssue: null,
+  };
+}
+
+function makeCandidate(overrides: Partial<GifPlacementInput> = {}): GifPlacementInput {
+  const gifWidth =
+    overrides.gifInspection && overrides.gifInspection.ok ? overrides.gifInspection.width : 860;
+  const gifHeight =
+    overrides.gifInspection && overrides.gifInspection.ok ? overrides.gifInspection.height : 480;
+  const localTop = overrides.localTop ?? 4000;
+  const localBottom = overrides.localBottom ?? localTop + gifHeight;
+
+  return {
+    sourceKey: overrides.sourceKey ?? 'node-1:0',
+    nodeId: overrides.nodeId ?? 'node-1',
+    nodeName: overrides.nodeName ?? 'GIF_슬롯_01',
+    nodeType: overrides.nodeType ?? 'RECTANGLE',
+    fillIndex: overrides.fillIndex ?? 0,
+    imageHash: overrides.imageHash ?? 'hash-1',
+    sourceKind: overrides.sourceKind ?? 'auto',
+    manualFileName: overrides.manualFileName ?? null,
+    hasNonAxisAlignedTransform: overrides.hasNonAxisAlignedTransform ?? false,
+    localLeft: overrides.localLeft ?? 0,
+    localTop,
+    localRight: overrides.localRight ?? gifWidth,
+    localBottom,
+    isSupportedNodeType: overrides.isSupportedNodeType ?? true,
+    hasVisibleChildren: overrides.hasVisibleChildren ?? false,
+    hasCornerRadius: overrides.hasCornerRadius ?? false,
+    hasVisibleStroke: overrides.hasVisibleStroke ?? false,
+    hasVisibleEffects: overrides.hasVisibleEffects ?? false,
+    hasUnsupportedBlendOrOpacity: overrides.hasUnsupportedBlendOrOpacity ?? false,
+    hasMaskIssue: overrides.hasMaskIssue ?? false,
+    isClippedByAncestor: overrides.isClippedByAncestor ?? false,
+    hasMultipleImageFills: overrides.hasMultipleImageFills ?? false,
+    hasVisibleFillAboveGif: overrides.hasVisibleFillAboveGif ?? false,
+    scaleMode: overrides.scaleMode ?? 'FILL',
+    hasImageRotationOrFilters: overrides.hasImageRotationOrFilters ?? false,
+    hasUnsupportedImageStroke: overrides.hasUnsupportedImageStroke ?? false,
+    occludingLayerNames: overrides.occludingLayerNames ?? [],
+    gifInspection: overrides.gifInspection === undefined ? okGif(gifWidth, gifHeight) : overrides.gifInspection,
+    readError: overrides.readError === undefined ? null : overrides.readError,
+  };
+}
+
+describe('buildExportPlan', () => {
+  it('plans a single JPEG when there are no GIFs', () => {
+    const plan = buildExportPlan({
+      frameName: '정적 상세: 테스트',
+      frameWidth: 860,
+      frameHeight: 5000,
+      isRootAxisAligned: true,
+      gifCandidates: [],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+    expect(plan.zipFilename).toBe('정적 상세_ 테스트.zip');
+    expect(plan.items).toEqual([
+      {
+        kind: 'jpeg',
+        index: 1,
+        filename: 'export-01.jpg',
+        width: 860,
+        height: 5000,
+        top: 0,
+        bottom: 5000,
+        warnings: [],
+        autoSplitByLimit: false,
+      },
+    ]);
+  });
+
+  it('plans baseline 860x12000 frame with one GIF at Y=4000', () => {
+    const plan = buildExportPlan({
+      frameName: '01_기준_상세페이지_860x12000',
+      frameWidth: 860,
+      frameHeight: 12000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ localTop: 4000, localBottom: 4480 })],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+    expect(plan.errors).toEqual([]);
+    expect(plan.items.map((i) => ({ filename: i.filename, kind: i.kind, top: i.top, bottom: i.bottom }))).toEqual([
+      { filename: 'export-01.jpg', kind: 'jpeg', top: 0, bottom: 4000 },
+      { filename: 'export-02.gif', kind: 'gif', top: 4000, bottom: 4480 },
+      { filename: 'export-03.jpg', kind: 'jpeg', top: 4480, bottom: 12000 },
+    ]);
+  });
+
+  it('handles touching GIFs, top/bottom edge GIFs, and GIF-only frames without empty JPEGs', () => {
+    const plan = buildExportPlan({
+      frameName: 'GIF_Only',
+      frameWidth: 860,
+      frameHeight: 960,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({ sourceKey: 'g2', nodeId: 'g2', nodeName: 'G2', localTop: 480, localBottom: 960 }),
+        makeCandidate({ sourceKey: 'g1', nodeId: 'g1', nodeName: 'G1', localTop: 0, localBottom: 480 }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+    expect(plan.items.map((i) => ({ filename: i.filename, kind: i.kind, node: i.kind === 'gif' ? i.nodeName : '' }))).toEqual([
+      { filename: 'export-01.gif', kind: 'gif', node: 'G1' },
+      { filename: 'export-02.gif', kind: 'gif', node: 'G2' },
+    ]);
+  });
+
+  it('blocks overlapping GIF Y intervals', () => {
+    const plan = buildExportPlan({
+      frameName: 'overlap',
+      frameWidth: 860,
+      frameHeight: 3000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({ sourceKey: 'g1', nodeId: 'g1', nodeName: 'G1', localTop: 100, localBottom: 580 }),
+        makeCandidate({ sourceKey: 'g2', nodeId: 'g2', nodeName: 'G2', localTop: 500, localBottom: 980 }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(false);
+    expect(plan.errors.some((e) => e.code === 'gif-overlapping-y')).toBe(true);
+  });
+
+  it('allows full-width CROP and size differences with warnings, and blocks narrow width', () => {
+    const scaledPlan = buildExportPlan({
+      frameName: 'scaled',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          gifInspection: okGif(1000, 500),
+          scaleMode: 'CROP',
+          localLeft: 0,
+          localRight: 860,
+          localTop: 200.4,
+          localBottom: 631.4,
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(scaledPlan.canExport).toBe(true);
+    expect(scaledPlan.warnings.some((w) => w.code === 'gif-size-mismatch')).toBe(true);
+    expect(scaledPlan.warnings.some((w) => w.code === 'gif-crop-mode')).toBe(true);
+    expect(scaledPlan.warnings.some((w) => w.code === 'gif-fractional-vertical-rounded')).toBe(true);
+    expect(scaledPlan.items[1]?.top).toBe(200);
+    expect(scaledPlan.items[1]?.bottom).toBe(631);
+
+    // Narrow placement is still blocked
+    const narrowPlan = buildExportPlan({
+      frameName: 'narrow',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          gifInspection: okGif(600, 480),
+          localLeft: 130,
+          localRight: 730,
+          localTop: 200,
+          localBottom: 680,
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+    expect(narrowPlan.canExport).toBe(false);
+    expect(narrowPlan.errors.some((e) => e.code === 'gif-not-full-width')).toBe(true);
+  });
+
+  it('blocks TILE mode, childless/children FRAME rules, masks, occlusion, and fill stacking', () => {
+    const plan = buildExportPlan({
+      frameName: 'blockers',
+      frameWidth: 860,
+      frameHeight: 3000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          scaleMode: 'TILE',
+          localTop: 100,
+          localBottom: 580,
+          hasMaskIssue: true,
+          hasVisibleFillAboveGif: true,
+          hasVisibleChildren: true,
+          occludingLayerNames: ['오버레이_배지'],
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(false);
+    const codes = new Set(plan.errors.map((e) => e.code));
+    expect(codes.has('gif-unsupported-scale-mode')).toBe(true);
+    expect(codes.has('gif-mask')).toBe(true);
+    expect(codes.has('gif-fill-above')).toBe(true);
+    expect(codes.has('gif-unsupported-node-type')).toBe(true);
+    expect(codes.has('gif-occluded-by-foreground')).toBe(true);
+  });
+
+  it('allows childless FRAME with cornerRadius=0 and [SOLID, IMAGE] fill order', () => {
+    const plan = buildExportPlan({
+      frameName: 'frame-gif-solid-below',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          nodeType: 'FRAME',
+          isSupportedNodeType: true,
+          hasVisibleChildren: false,
+          hasCornerRadius: false,
+          hasVisibleFillAboveGif: false,
+          localTop: 500,
+          localBottom: 980,
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+  });
+
+  it('blocks transparent GIF and read failures with manual match hint', () => {
+    const transparentGif = okGif(860, 480);
+    if (transparentGif.ok) {
+      transparentGif.transparencyIssue = 'disposal2-background-exposure';
+    }
+
+    const p1 = buildExportPlan({
+      frameName: 'transparent',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ gifInspection: transparentGif })],
+      maxStaticHeight: null,
+    });
+    expect(p1.canExport).toBe(false);
+    expect(p1.errors.some((e) => e.code === 'gif-transparent')).toBe(true);
+
+    const p2 = buildExportPlan({
+      frameName: 'read-fail',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ gifInspection: null, readError: 'timeout' })],
+      maxStaticHeight: null,
+    });
+    expect(p2.canExport).toBe(false);
+    expect(p2.errors[0]?.canManualMatch).toBe(true);
+  });
+
+  it('splits long static spans at effectiveLimit and switches to 3-digit numbering at 100+ files', () => {
+    const verified = getVerifiedMaxJpegHeight(860);
+    expect(verified).toBe(16000);
+
+    // 1) Auto-split when user maxStaticHeight is null and static span > 16,000
+    const autoSplitPlan = buildExportPlan({
+      frameName: 'long-auto',
+      frameWidth: 860,
+      frameHeight: 35000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ localTop: 20000, localBottom: 20480 })],
+      maxStaticHeight: null,
+    });
+    expect(autoSplitPlan.canExport).toBe(true);
+    expect(autoSplitPlan.autoSplitOccurred).toBe(true);
+    expect(autoSplitPlan.items.map((i) => ({ f: i.filename, k: i.kind, h: i.height }))).toEqual([
+      { f: 'export-01.jpg', k: 'jpeg', h: 16000 },
+      { f: 'export-02.jpg', k: 'jpeg', h: 4000 },
+      { f: 'export-03.gif', k: 'gif', h: 480 },
+      { f: 'export-04.jpg', k: 'jpeg', h: 14520 },
+    ]);
+
+    // 2) User maxStaticHeight larger than verified limit is capped with warning
+    const cappedPlan = buildExportPlan({
+      frameName: 'capped',
+      frameWidth: 860,
+      frameHeight: 20000,
+      isRootAxisAligned: true,
+      gifCandidates: [],
+      maxStaticHeight: 25000,
+    });
+    expect(cappedPlan.canExport).toBe(true);
+    expect(cappedPlan.effectiveMaxJpegHeight).toBe(16000);
+    expect(cappedPlan.warnings.some((w) => w.code === 'max-static-height-capped')).toBe(true);
+
+    // 3) 99 -> 100 files digit padding transition
+    const plan99 = buildExportPlan({
+      frameName: 'n99',
+      frameWidth: 860,
+      frameHeight: 9900,
+      isRootAxisAligned: true,
+      gifCandidates: [],
+      maxStaticHeight: 100,
+    });
+    expect(plan99.items.length).toBe(99);
+    expect(plan99.items[0]?.filename).toBe('export-01.jpg');
+    expect(plan99.items[98]?.filename).toBe('export-99.jpg');
+
+    const plan100 = buildExportPlan({
+      frameName: '///...',
+      frameWidth: 860,
+      frameHeight: 10000,
+      isRootAxisAligned: true,
+      gifCandidates: [],
+      maxStaticHeight: 100,
+    });
+    expect(plan100.zipFilename).toBe('___.zip');
+    expect(plan100.items.length).toBe(100);
+    expect(plan100.items[0]?.filename).toBe('export-001.jpg');
+    expect(plan100.items[99]?.filename).toBe('export-100.jpg');
+  });
+});
