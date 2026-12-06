@@ -2,7 +2,7 @@
 
 Figma에서 상세페이지 프레임 하나를 선택하면 삽입된 GIF의 위아래에서 정적 구간을 나누고, JPEG와 원본 GIF를 업로드 순서대로 ZIP에 저장하는 플러그인 기획이다.
 
-`export-01.jpeg` → `export-02.gif` → `export-03.jpeg`
+`export-01.jpg` → `export-02.gif` → `export-03.jpg`
 
 - [제품 요구사항](PRD.md) — 사용 흐름, MVP 범위, 승인 기준
 - [유사 제품 및 대체 워크플로 조사](RESEARCH.md) — 기존 플러그인 비교와 제품 우선순위
