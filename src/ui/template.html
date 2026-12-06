@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>상세페이지 순차 내보내기 (Dev)</title>
+    <!-- INLINE_STYLE -->
+  </head>
+  <body>
+    <main class="app">
+      <header class="app-header">
+        <div>
+          <h1>상세페이지 순차 내보내기</h1>
+          <p class="subtitle">T01·T02 기술 검증 및 GIF 컨테이너 검사</p>
+        </div>
+        <button id="reanalyze-btn" class="btn btn-secondary" type="button">다시 분석</button>
+      </header>
+
+      <section class="card" aria-labelledby="selection-heading">
+        <div class="card-header">
+          <h2 id="selection-heading">선택 상태</h2>
+          <span id="selection-badge" class="badge badge-neutral">대기 중</span>
+        </div>
+        <p id="selection-message" class="status-text">선택 상태를 불러오는 중입니다...</p>
+        <dl id="frame-meta" class="meta-grid hidden">
+          <div>
+            <dt>프레임</dt>
+            <dd id="meta-name">-</dd>
+          </div>
+          <div>
+            <dt>크기 (px)</dt>
+            <dd id="meta-size">-</dd>
+          </div>
+          <div>
+            <dt>캔버스 좌표</dt>
+            <dd id="meta-origin">-</dd>
+          </div>
+          <div>
+            <dt>ZIP 파일명</dt>
+            <dd id="meta-zip">-</dd>
+          </div>
+        </dl>
+        <p id="mixed-warning" class="notice notice-warn hidden"></p>
+      </section>
+
+      <section class="card" aria-labelledby="fills-heading">
+        <div class="card-header">
+          <h2 id="fills-heading">감지된 이미지 채우기</h2>
+          <span id="fills-count" class="badge badge-neutral">0건</span>
+        </div>
+        <div id="fills-empty" class="empty-state">
+          프레임을 선택하면 가시 이미지 채우기와 GIF 컨테이너 검사 결과를 표시합니다.
+        </div>
+        <ul id="fills-list" class="fills-list"></ul>
+      </section>
+
+      <section class="card" aria-labelledby="t01-heading">
+        <div class="card-header">
+          <h2 id="t01-heading">T01 검증 도구</h2>
+        </div>
+        <p class="help-text">
+          기준 860×12,000 프레임과 소수점 좌표, Section Variable Mode, 형제 마스크, 다중 채우기,
+          Reverse Z-Index 테스트 프레임을 생성합니다.
+        </p>
+        <div class="actions-row">
+          <button id="create-fixtures-btn" class="btn btn-primary" type="button">
+            T01 검증용 프레임 생성
+          </button>
+        </div>
+        <div id="fixtures-status" class="fixtures-status hidden"></div>
+      </section>
+    </main>
+
+    <!-- INLINE_SCRIPT -->
+  </body>
+</html>
