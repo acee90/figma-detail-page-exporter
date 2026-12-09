@@ -1,64 +1,85 @@
 import {
   buildExportPlan,
   buildStoreZipParts,
+  computeResizedGifDimensions,
   crc32,
   getVerifiedMaxJpegHeight,
   inspectGifBytes,
   MAX_ZIP_TOTAL_BYTES,
+  resizeGifBytesAsync,
+  resizeRgbaBilinear,
   sanitizeZipFilename,
   type AnalyzedImageFill,
   type ExportJobRequestItem,
   type ExportPlan,
   type ExportPlanItem,
+  type FrameResizerFn,
   type GifInspectionResult,
   type GifPlacementInput,
   type MainToUiMessage,
   type SelectionReport,
+  type StaticExportFormat,
   type StoreZipEntry,
   type UiToMainMessage,
 } from '../core';
 
+const appEl = document.getElementById('app') as HTMLElement;
+const gifModePill = document.getElementById('gif-mode-pill') as HTMLSpanElement;
 const reanalyzeBtn = document.getElementById('reanalyze-btn') as HTMLButtonElement;
-const selectionBadge = document.getElementById('selection-badge') as HTMLSpanElement;
-const selectionMessage = document.getElementById('selection-message') as HTMLParagraphElement;
-const frameMeta = document.getElementById('frame-meta') as HTMLDListElement;
-const metaName = document.getElementById('meta-name') as HTMLElement;
-const metaSize = document.getElementById('meta-size') as HTMLElement;
-const metaZip = document.getElementById('meta-zip') as HTMLElement;
-const staleWarning = document.getElementById('stale-warning') as HTMLParagraphElement;
-const mixedWarning = document.getElementById('mixed-warning') as HTMLParagraphElement;
 
-const exportControlsCard = document.getElementById('export-controls-card') as HTMLElement;
-const planSummaryBadge = document.getElementById('plan-summary-badge') as HTMLSpanElement;
+const scaleSelect = document.getElementById('scale-select') as HTMLSelectElement;
+const formatSelect = document.getElementById('format-select') as HTMLSelectElement;
+const moreSettingsBtn = document.getElementById('more-settings-btn') as HTMLButtonElement;
+const moreSettingsPanel = document.getElementById('more-settings-panel') as HTMLElement;
+
+const splitGifsCheckbox = document.getElementById('split-gifs-checkbox') as HTMLInputElement;
 const maxHeightEnabled = document.getElementById('max-height-enabled') as HTMLInputElement;
 const maxHeightInput = document.getElementById('max-height-input') as HTMLInputElement;
 const limitHelper = document.getElementById('limit-helper') as HTMLParagraphElement;
-const progressBox = document.getElementById('progress-box') as HTMLDivElement;
-const progressLabel = document.getElementById('progress-label') as HTMLSpanElement;
-const progressCount = document.getElementById('progress-count') as HTMLSpanElement;
-const progressFill = document.getElementById('progress-fill') as HTMLDivElement;
-const prepareZipBtn = document.getElementById('prepare-zip-btn') as HTMLButtonElement;
-const cancelExportBtn = document.getElementById('cancel-export-btn') as HTMLButtonElement;
-const downloadZipBtn = document.getElementById('download-zip-btn') as HTMLButtonElement;
-const resetExportBtn = document.getElementById('reset-export-btn') as HTMLButtonElement;
-const exportStatus = document.getElementById('export-status') as HTMLDivElement;
 
-const issuesCard = document.getElementById('issues-card') as HTMLElement;
-const issuesBadge = document.getElementById('issues-badge') as HTMLSpanElement;
-const issuesList = document.getElementById('issues-list') as HTMLUListElement;
-
-const planCard = document.getElementById('plan-card') as HTMLElement;
-const planCount = document.getElementById('plan-count') as HTMLSpanElement;
-const planEmpty = document.getElementById('plan-empty') as HTMLDivElement;
-const planList = document.getElementById('plan-list') as HTMLUListElement;
-
-const manualFillsDetails = document.getElementById('manual-fills-details') as HTMLDetailsElement;
+const manualFillsSection = document.getElementById('manual-fills-section') as HTMLDivElement;
 const fillsCount = document.getElementById('fills-count') as HTMLSpanElement;
 const fillsList = document.getElementById('fills-list') as HTMLUListElement;
 
 const copyDebugBtn = document.getElementById('copy-debug-btn') as HTMLButtonElement;
 const saveDebugBtn = document.getElementById('save-debug-btn') as HTMLButtonElement;
 const debugStatus = document.getElementById('debug-status') as HTMLDivElement;
+
+const exportBtn = document.getElementById('export-btn') as HTMLButtonElement;
+const progressBox = document.getElementById('progress-box') as HTMLDivElement;
+const progressLabel = document.getElementById('progress-label') as HTMLSpanElement;
+const progressCount = document.getElementById('progress-count') as HTMLSpanElement;
+const progressFill = document.getElementById('progress-fill') as HTMLDivElement;
+const cancelExportBtn = document.getElementById('cancel-export-btn') as HTMLButtonElement;
+
+const downloadRow = document.getElementById('download-row') as HTMLDivElement;
+const downloadZipBtn = document.getElementById('download-zip-btn') as HTMLButtonElement;
+const resetExportBtn = document.getElementById('reset-export-btn') as HTMLButtonElement;
+
+const selectionHint = document.getElementById('selection-hint') as HTMLParagraphElement;
+const staleWarning = document.getElementById('stale-warning') as HTMLDivElement;
+const exportStatus = document.getElementById('export-status') as HTMLDivElement;
+
+const issuesBox = document.getElementById('issues-box') as HTMLElement;
+const issuesList = document.getElementById('issues-list') as HTMLUListElement;
+const reportBar = document.getElementById('report-bar') as HTMLDivElement;
+const copyReportBtn = document.getElementById('copy-report-btn') as HTMLButtonElement;
+
+const warningsSection = document.getElementById('warnings-section') as HTMLElement;
+const warningsToggleBtn = document.getElementById('warnings-toggle-btn') as HTMLButtonElement;
+const warningsChevron = document.getElementById('warnings-chevron') as unknown as SVGSVGElement;
+const warningsCount = document.getElementById('warnings-count') as HTMLSpanElement;
+const warningsContent = document.getElementById('warnings-content') as HTMLDivElement;
+const warningsList = document.getElementById('warnings-list') as HTMLUListElement;
+
+const previewSection = document.getElementById('preview-section') as HTMLElement;
+const previewToggleBtn = document.getElementById('preview-toggle-btn') as HTMLButtonElement;
+const previewChevron = document.getElementById('preview-chevron') as unknown as SVGSVGElement;
+const previewSummary = document.getElementById('preview-summary') as HTMLSpanElement;
+const previewContent = document.getElementById('preview-content') as HTMLDivElement;
+const planEmpty = document.getElementById('plan-empty') as HTMLDivElement;
+const planList = document.getElementById('plan-list') as HTMLUListElement;
+
 const manualGifFileInput = document.getElementById('manual-gif-file-input') as HTMLInputElement;
 
 interface ManualGifMatch {
@@ -79,6 +100,7 @@ interface DebugLogEntry {
 type ExportUiPhase = 'idle' | 'review' | 'preparing' | 'ready-to-download';
 
 const MAX_DEBUG_LOGS = 50;
+const PLUGIN_WIDTH = 300;
 
 let currentReport: SelectionReport | null = null;
 let currentPlan: ExportPlan | null = null;
@@ -92,6 +114,10 @@ let readyZipFilename = 'export.zip';
 let exportNotice: { tone: 'ok' | 'warn' | 'err'; text: string } | null = null;
 let pendingManualTargetKey: string | null = null;
 let activeDebugBlobUrl: string | null = null;
+let settingsOpen = false;
+let previewOpen = false;
+let warningsOpen = false;
+let lastRequestedHeight = 0;
 
 const manualMatches = new Map<string, ManualGifMatch>();
 const debugLogs: DebugLogEntry[] = [];
@@ -111,14 +137,141 @@ function postToMain(msg: UiToMainMessage): void {
   parent.postMessage({ pluginMessage: msg }, '*');
 }
 
+function requestAutoResize(): void {
+  const height = Math.max(150, Math.min(680, Math.ceil(appEl.getBoundingClientRect().height) + 2));
+  if (Math.abs(height - lastRequestedHeight) >= 2) {
+    lastRequestedHeight = height;
+    postToMain({ type: 'resize-ui', width: PLUGIN_WIDTH, height });
+  }
+}
+
 function formatNum(n: number): string {
-  return Number.isInteger(n) ? n.toLocaleString('en-US') : n.toFixed(2);
+  return Number.isInteger(n) ? n.toLocaleString('en-US') : n.toFixed(1);
+}
+
+function readScaleOption(): number {
+  const val = Number(scaleSelect.value);
+  return Number.isFinite(val) && val > 0 ? val : 1;
+}
+
+function readStaticFormatOption(): StaticExportFormat {
+  return formatSelect.value === 'PNG' ? 'PNG' : 'JPG';
+}
+
+function readMaxStaticHeightOption(): number | null {
+  if (!maxHeightEnabled.checked) {
+    return null;
+  }
+  const parsed = Number(maxHeightInput.value);
+  if (!Number.isFinite(parsed)) {
+    return 0;
+  }
+  return Math.floor(parsed);
+}
+
+function createCanvasFrameResizer(): FrameResizerFn {
+  const srcCanvas = document.createElement('canvas');
+  const dstCanvas = document.createElement('canvas');
+  const srcCtx = srcCanvas.getContext('2d');
+  const dstCtx = dstCanvas.getContext('2d');
+
+  if (!srcCtx || !dstCtx) {
+    return resizeRgbaBilinear;
+  }
+
+  return (srcRgba, srcW, srcH, dstW, dstH) => {
+    if (srcCanvas.width !== srcW || srcCanvas.height !== srcH) {
+      srcCanvas.width = srcW;
+      srcCanvas.height = srcH;
+    }
+    if (dstCanvas.width !== dstW || dstCanvas.height !== dstH) {
+      dstCanvas.width = dstW;
+      dstCanvas.height = dstH;
+    }
+
+    const srcImageData = srcCtx.createImageData(srcW, srcH);
+    srcImageData.data.set(srcRgba);
+    srcCtx.putImageData(srcImageData, 0, 0);
+
+    dstCtx.imageSmoothingEnabled = true;
+    dstCtx.imageSmoothingQuality = 'high';
+    dstCtx.clearRect(0, 0, dstW, dstH);
+    dstCtx.drawImage(srcCanvas, 0, 0, srcW, srcH, 0, 0, dstW, dstH);
+
+    return dstCtx.getImageData(0, 0, dstW, dstH).data;
+  };
+}
+
+function yieldFrame(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function decodePngToRgba(
+  pngBytes: Uint8Array,
+): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+  const blob = new Blob([pngBytes as unknown as BlobPart], { type: 'image/png' });
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('2D 캔버스 컨텍스트를 생성하지 못했습니다.');
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    return {
+      rgba: imgData.data,
+      width: bitmap.width,
+      height: bitmap.height,
+    };
+  } finally {
+    bitmap.close();
+  }
+}
+
+function buildCompactReportText(): string {
+  const lines: string[] = [
+    '[Figma Export+ 오류 리포트]',
+    `시각: ${new Date().toISOString()}`,
+    `프레임: ${currentReport?.frameName ?? '-'} (${formatNum(currentReport?.frameWidth ?? 0)}×${formatNum(currentReport?.frameHeight ?? 0)} px)`,
+    `설정: ${readScaleOption()}x / ${readStaticFormatOption()} / GIF분할=${splitGifsCheckbox.checked ? 'ON' : 'OFF'}`,
+  ];
+
+  if (exportNotice && exportNotice.tone === 'err') {
+    lines.push(`실행 오류: ${exportNotice.text}`);
+  }
+
+  const errors = currentPlan?.errors ?? [];
+  if (errors.length > 0) {
+    lines.push(`차단 에러 (${errors.length}건):`);
+    for (const err of errors.slice(0, 10)) {
+      lines.push(`- [${err.code}] ${err.message}`);
+    }
+  }
+
+  const warnings = currentPlan?.warnings ?? [];
+  if (warnings.length > 0) {
+    lines.push(`참고 안내: ${warnings.length}건`);
+  }
+
+  const recent = debugLogs.slice(-5);
+  if (recent.length > 0) {
+    lines.push('최근 로그:');
+    for (const log of recent) {
+      lines.push(`- ${log.time} ${log.event}${log.detail ? ` ${JSON.stringify(log.detail)}` : ''}`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 function showDebugNotice(tone: 'ok' | 'warn' | 'err', text: string): void {
   debugStatus.className = `notice notice-${tone}`;
   debugStatus.classList.remove('hidden');
   debugStatus.textContent = text;
+  requestAutoResize();
 }
 
 function buildDebugSnapshotJson(): string {
@@ -133,9 +286,12 @@ function buildDebugSnapshotJson(): string {
 
   const payload = {
     exportedAt: new Date().toISOString(),
-    pluginVersion: '0.1.0',
+    pluginVersion: '0.2.0',
     uiPhase,
     options: {
+      scale: readScaleOption(),
+      staticFormat: readStaticFormatOption(),
+      splitGifs: splitGifsCheckbox.checked,
       maxStaticHeightEnabled: maxHeightEnabled.checked,
       maxStaticHeightValue: readMaxStaticHeightOption(),
     },
@@ -216,17 +372,6 @@ function pruneInvalidManualMatches(report: SelectionReport): void {
   }
 }
 
-function readMaxStaticHeightOption(): number | null {
-  if (!maxHeightEnabled.checked) {
-    return null;
-  }
-  const parsed = Number(maxHeightInput.value);
-  if (!Number.isFinite(parsed)) {
-    return 0;
-  }
-  return Math.floor(parsed);
-}
-
 function computePlanForCurrentReport(): ExportPlan | null {
   const report = currentReport;
   if (!report || report.status !== 'ok') {
@@ -293,6 +438,9 @@ function computePlanForCurrentReport(): ExportPlan | null {
     unsupportedImageStrokeNodes: report.unsupportedImageStrokeNodes,
     maxStaticHeight: readMaxStaticHeightOption(),
     unconfirmedManualSourceKeys,
+    scale: readScaleOption(),
+    staticFormat: readStaticFormatOption(),
+    splitGifs: splitGifsCheckbox.checked,
   });
 }
 
@@ -302,53 +450,42 @@ function openManualGifPicker(sourceKey: string): void {
   manualGifFileInput.click();
 }
 
-function renderPlanRow(item: ExportPlanItem): HTMLLIElement {
+function renderPlanRow(item: ExportPlanItem, plan: ExportPlan): HTMLLIElement {
   const li = document.createElement('li');
   li.className = 'plan-item';
 
   const top = document.createElement('div');
   top.className = 'plan-top';
 
-  const titleGroup = document.createElement('div');
-  titleGroup.className = 'plan-title-group';
-
   const filename = document.createElement('span');
   filename.className = 'plan-filename';
   filename.textContent = item.filename;
 
-  const formatBadge = document.createElement('span');
-  formatBadge.className = item.kind === 'gif' ? 'badge badge-ok' : 'badge badge-neutral';
-  formatBadge.textContent = item.kind === 'gif' ? 'GIF' : 'JPG';
+  const badge = document.createElement('span');
+  badge.className =
+    item.kind === 'gif' ? 'plan-badge plan-badge-gif' : 'plan-badge plan-badge-static';
+  badge.textContent = item.kind === 'gif' ? 'GIF' : plan.staticFormat;
 
-  titleGroup.appendChild(filename);
-  titleGroup.appendChild(formatBadge);
-  top.appendChild(titleGroup);
-
-  if (item.kind === 'gif') {
-    const sourceBadge = document.createElement('span');
-    sourceBadge.className = item.sourceKind === 'manual' ? 'badge badge-warn' : 'badge badge-ok';
-    sourceBadge.textContent =
-      item.sourceKind === 'manual' ? '직접 지정' : '자동 감지';
-    top.appendChild(sourceBadge);
-  }
-
+  top.appendChild(filename);
+  top.appendChild(badge);
   li.appendChild(top);
 
   const meta = document.createElement('div');
   meta.className = 'plan-meta';
-  const baseMeta = `${formatNum(item.width)}×${formatNum(item.height)} px · Y ${formatNum(item.top)}–${formatNum(item.bottom)}`;
-  meta.textContent =
-    item.kind === 'gif'
-      ? `${baseMeta} · ${item.nodeName}${item.manualFileName ? ` (${item.manualFileName})` : ''}`
-      : baseMeta;
-  li.appendChild(meta);
 
-  for (const warn of item.warnings) {
-    const warnEl = document.createElement('div');
-    warnEl.className = 'plan-warn';
-    warnEl.textContent = warn;
-    li.appendChild(warnEl);
+  if (item.kind === 'gif') {
+    const resized = computeResizedGifDimensions(item.gifWidth, item.gifHeight, plan.outputWidth);
+    const dimText =
+      item.gifWidth !== plan.outputWidth
+        ? `${formatNum(item.gifWidth)}×${formatNum(item.gifHeight)} → ${formatNum(resized.width)}×${formatNum(resized.height)} px`
+        : `${formatNum(resized.width)}×${formatNum(resized.height)} px`;
+    meta.textContent = `${dimText} · ${item.nodeName}`;
+  } else {
+    const outW = plan.outputWidth;
+    const outH = Math.max(1, Math.round(item.height * plan.scale));
+    meta.textContent = `${formatNum(outW)}×${formatNum(outH)} px · Y ${formatNum(item.top)}–${formatNum(item.bottom)}`;
   }
+  li.appendChild(meta);
 
   return li;
 }
@@ -367,38 +504,25 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
   title.textContent = fill.nodeName;
 
   const badge = document.createElement('span');
-  badge.className = 'badge';
-  if (manual) {
-    if (!manual.inspection.ok || manual.inspection.transparencyIssue) {
-      badge.classList.add('badge-err');
-      badge.textContent = '직접 지정 오류';
-    } else if (!manual.confirmed) {
-      badge.classList.add('badge-warn');
-      badge.textContent = '확인 필요';
-    } else {
-      badge.classList.add('badge-ok');
-      badge.textContent = '직접 지정됨';
-    }
-  } else if (fill.detectedFormat === 'GIF') {
-    badge.classList.add('badge-ok');
-    badge.textContent = 'GIF';
-  } else {
-    badge.classList.add('badge-neutral');
-    badge.textContent = fill.detectedFormat ?? '이미지';
-  }
+  badge.className =
+    manual && manual.confirmed
+      ? 'plan-badge plan-badge-gif'
+      : fill.detectedFormat === 'GIF'
+        ? 'plan-badge plan-badge-gif'
+        : 'plan-badge plan-badge-static';
+  badge.textContent = manual
+    ? manual.confirmed
+      ? '지정됨'
+      : '확인 필요'
+    : (fill.detectedFormat ?? 'IMG');
 
   top.appendChild(title);
   top.appendChild(badge);
   li.appendChild(top);
 
-  const meta = document.createElement('div');
-  meta.className = 'fill-meta';
-  meta.textContent = `${formatNum(fill.layerWidth)}×${formatNum(fill.layerHeight)} px · Y ${formatNum(fill.localTop)}–${formatNum(fill.localBottom)}`;
-  li.appendChild(meta);
-
   if (manual && manual.inspection.ok && !manual.inspection.transparencyIssue) {
     const confirmBox = document.createElement('label');
-    confirmBox.className = 'manual-confirm-box checkbox-label';
+    confirmBox.className = 'manual-confirm-box';
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = manual.confirmed;
@@ -411,7 +535,7 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
       renderAll();
     });
     const text = document.createElement('span');
-    text.textContent = `“${fill.nodeName}”에 ${manual.fileName} (${manual.inspection.width}×${manual.inspection.height} px) 적용 확인`;
+    text.textContent = `${manual.fileName} (${manual.inspection.width}×${manual.inspection.height}) 적용 확인`;
     confirmBox.appendChild(cb);
     confirmBox.appendChild(text);
     li.appendChild(confirmBox);
@@ -422,8 +546,8 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
 
   const focusBtn = document.createElement('button');
   focusBtn.type = 'button';
-  focusBtn.className = 'btn btn-small';
-  focusBtn.textContent = '위치 보기';
+  focusBtn.className = 'btn-mini';
+  focusBtn.textContent = '위치';
   focusBtn.addEventListener('click', () => {
     postToMain({ type: 'focus-node', nodeId: fill.nodeId });
   });
@@ -431,9 +555,9 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
 
   const manualBtn = document.createElement('button');
   manualBtn.type = 'button';
-  manualBtn.className = 'btn btn-small';
+  manualBtn.className = 'btn-mini';
   manualBtn.disabled = uiPhase === 'preparing';
-  manualBtn.textContent = manual ? '다른 GIF 지정' : '로컬 GIF 지정';
+  manualBtn.textContent = manual ? '변경' : 'GIF 지정';
   manualBtn.addEventListener('click', () => {
     openManualGifPicker(fill.sourceKey);
   });
@@ -442,9 +566,9 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
   if (manual) {
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
-    clearBtn.className = 'btn btn-small';
+    clearBtn.className = 'btn-mini';
     clearBtn.disabled = uiPhase === 'preparing';
-    clearBtn.textContent = '지정 해제';
+    clearBtn.textContent = '해제';
     clearBtn.addEventListener('click', () => {
       manualMatches.delete(fill.sourceKey);
       if (uiPhase === 'ready-to-download') {
@@ -461,91 +585,73 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
 
 function renderAll(): void {
   const report = currentReport;
-  if (!report) {
-    return;
-  }
-
-  selectionMessage.textContent = report.message;
-
-  if (report.status !== 'ok') {
-    currentPlan = null;
-    selectionBadge.className = 'badge badge-warn';
-    selectionBadge.textContent =
-      report.status === 'empty'
-        ? '선택 없음'
-        : report.status === 'multiple'
-          ? '다중 선택'
-          : '프레임 아님';
-    frameMeta.classList.add('hidden');
-    staleWarning.classList.add('hidden');
-    mixedWarning.classList.add('hidden');
-    exportControlsCard.classList.add('hidden');
-    issuesCard.classList.add('hidden');
-    planCard.classList.add('hidden');
-    manualFillsDetails.classList.add('hidden');
-    return;
-  }
-
-  currentPlan = computePlanForCurrentReport();
-
-  selectionBadge.className = report.stale ? 'badge badge-warn' : 'badge badge-ok';
-  selectionBadge.textContent = report.stale ? '재분석 필요' : '준비됨';
-  frameMeta.classList.remove('hidden');
-
-  metaName.textContent = report.frameName ?? '-';
-  metaSize.textContent = `${formatNum(report.frameWidth ?? 0)} × ${formatNum(report.frameHeight ?? 0)}`;
-  metaZip.textContent = currentPlan?.zipFilename ?? sanitizeZipFilename(report.frameName ?? '');
-
-  if (report.stale) {
-    staleWarning.classList.remove('hidden');
-    staleWarning.textContent =
-      '문서가 변경되었습니다. 상단 “다시 분석”을 누른 뒤 내보내세요.';
-  } else {
-    staleWarning.classList.add('hidden');
-  }
-
-  if (report.mixedFillNodeNames.length > 0) {
-    mixedWarning.classList.remove('hidden');
-    mixedWarning.textContent = `일부 복합 채우기 레이어가 감지되었습니다: ${report.mixedFillNodeNames.join(', ')}`;
-  } else {
-    mixedWarning.classList.add('hidden');
-  }
-
-  exportControlsCard.classList.remove('hidden');
-  const verifiedLimit = getVerifiedMaxJpegHeight(report.frameWidth ?? 0);
   const isPreparing = uiPhase === 'preparing';
   const isReady = uiPhase === 'ready-to-download';
 
+  gifModePill.classList.toggle('is-off', !splitGifsCheckbox.checked);
+  gifModePill.textContent = splitGifsCheckbox.checked ? 'GIF+' : 'STATIC';
+
+  scaleSelect.disabled = isPreparing;
+  formatSelect.disabled = isPreparing;
+  splitGifsCheckbox.disabled = isPreparing;
   maxHeightEnabled.disabled = isPreparing;
   maxHeightInput.disabled = isPreparing || !maxHeightEnabled.checked;
   reanalyzeBtn.disabled = isPreparing;
 
+  moreSettingsPanel.classList.toggle('hidden', !settingsOpen);
+  moreSettingsBtn.classList.toggle('is-active', settingsOpen);
+  moreSettingsBtn.setAttribute('aria-expanded', String(settingsOpen));
+
+  if (!report || report.status !== 'ok') {
+    currentPlan = null;
+    exportBtn.classList.remove('hidden');
+    exportBtn.disabled = true;
+    exportBtn.textContent = 'Export';
+    progressBox.classList.add('hidden');
+    downloadRow.classList.add('hidden');
+
+    selectionHint.classList.remove('hidden');
+    selectionHint.textContent = report?.message ?? '상세페이지 프레임을 하나 선택하세요.';
+    staleWarning.classList.add('hidden');
+    exportStatus.classList.add('hidden');
+    issuesBox.classList.add('hidden');
+    reportBar.classList.add('hidden');
+    warningsSection.classList.add('hidden');
+    previewSection.classList.add('hidden');
+    manualFillsSection.classList.add('hidden');
+    limitHelper.textContent = '';
+    requestAutoResize();
+    return;
+  }
+
+  currentPlan = computePlanForCurrentReport();
+  selectionHint.classList.add('hidden');
+
+  const verifiedLimit = getVerifiedMaxJpegHeight(report.frameWidth ?? 0, readScaleOption());
   if (verifiedLimit > 0) {
     limitHelper.textContent = maxHeightEnabled.checked
-      ? `입력 높이 기준으로 긴 JPG 구간을 자동 분할합니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
-      : `필요할 때만 켜세요. 매우 긴 JPG 구간(${verifiedLimit.toLocaleString('en-US')} px 초과)은 자동으로 분할됩니다.`;
+      ? `정적 구간을 입력 높이 단위로 분할합니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
+      : `필요할 때만 켜세요 (현재 폭 자동 상한 ${verifiedLimit.toLocaleString('en-US')} px).`;
   } else {
-    limitHelper.textContent = '현재 프레임 크기는 지원 가능한 최대 폭을 초과합니다.';
+    limitHelper.textContent = '선택한 배율의 출력 폭이 최대 한도(16,000 px)를 초과합니다.';
   }
 
-  if (currentPlan && currentPlan.canExport) {
-    planSummaryBadge.className =
-      currentPlan.warnings.length > 0 ? 'badge badge-warn' : 'badge badge-ok';
-    planSummaryBadge.textContent = `${currentPlan.items.length}개 파일`;
+  if (report.stale) {
+    staleWarning.classList.remove('hidden');
+    staleWarning.textContent = '레이어가 변경되었습니다. 우측 상단 새로고침(↻)을 누른 뒤 내보내세요.';
   } else {
-    planSummaryBadge.className = 'badge badge-err';
-    planSummaryBadge.textContent = '확인 필요';
+    staleWarning.classList.add('hidden');
   }
 
+  // Primary Export button / Progress / Download state
+  exportBtn.classList.toggle('hidden', isPreparing || isReady);
   progressBox.classList.toggle('hidden', !isPreparing);
-  prepareZipBtn.classList.toggle('hidden', isPreparing || isReady);
-  cancelExportBtn.classList.toggle('hidden', !isPreparing);
-  downloadZipBtn.classList.toggle('hidden', !isReady);
-  resetExportBtn.classList.toggle('hidden', !isReady);
+  downloadRow.classList.toggle('hidden', !isReady);
 
-  prepareZipBtn.disabled =
-    isPreparing || report.stale || !currentPlan || !currentPlan.canExport;
-  downloadZipBtn.textContent = `ZIP 다운로드 (${readyZipFilename})`;
+  const frameLabel = report.frameName ?? 'Frame';
+  exportBtn.textContent = `Export ${frameLabel}`;
+  exportBtn.disabled = isPreparing || report.stale || !currentPlan || !currentPlan.canExport;
+  downloadZipBtn.textContent = `Download ${readyZipFilename}`;
 
   if (exportNotice) {
     exportStatus.classList.remove('hidden');
@@ -555,97 +661,125 @@ function renderAll(): void {
     exportStatus.classList.add('hidden');
   }
 
-  const allIssues = [
-    ...(currentPlan?.errors ?? []),
-    ...(currentPlan?.warnings ?? []),
-  ];
-  if (allIssues.length > 0) {
-    issuesCard.classList.remove('hidden');
-    const errCount = currentPlan?.errors.length ?? 0;
-    const warnCount = currentPlan?.warnings.length ?? 0;
-    issuesBadge.className = errCount > 0 ? 'badge badge-err' : 'badge badge-warn';
-    issuesBadge.textContent =
-      errCount > 0 && warnCount > 0
-        ? `오류 ${errCount} · 참고 ${warnCount}`
-        : errCount > 0
-          ? `오류 ${errCount}건`
-          : `참고 ${warnCount}건`;
+  // Blocking errors (always visible) & Warnings (1-depth collapsible)
+  const errors = currentPlan?.errors ?? [];
+  const importantWarnings = (currentPlan?.warnings ?? []).filter(
+    (w) => w.code !== 'gif-size-mismatch',
+  );
 
-    issuesList.replaceChildren();
-    for (const issue of allIssues) {
-      const li = document.createElement('li');
-      li.className = `issue-item ${issue.severity === 'error' ? 'issue-err' : 'issue-warn'}`;
+  const renderIssueItem = (issue: (typeof errors)[number]): HTMLLIElement => {
+    const li = document.createElement('li');
+    li.className = `issue-item ${issue.severity === 'error' ? 'issue-err' : 'issue-warn'}`;
 
-      const text = document.createElement('div');
-      text.textContent = issue.message;
-      li.appendChild(text);
+    const text = document.createElement('div');
+    text.textContent = issue.message;
+    li.appendChild(text);
 
-      if (issue.nodeId || issue.canManualMatch) {
-        const actionRow = document.createElement('div');
-        actionRow.className = 'issue-actions';
-        if (issue.nodeId) {
-          const locBtn = document.createElement('button');
-          locBtn.type = 'button';
-          locBtn.className = 'btn btn-small';
-          locBtn.textContent = '위치 보기';
-          const targetId = issue.nodeId;
-          locBtn.addEventListener('click', () => {
-            postToMain({ type: 'focus-node', nodeId: targetId });
-          });
-          actionRow.appendChild(locBtn);
-        }
-        if (issue.canManualMatch && issue.sourceKey) {
-          const pickBtn = document.createElement('button');
-          pickBtn.type = 'button';
-          pickBtn.className = 'btn btn-small';
-          pickBtn.textContent = '로컬 GIF 지정';
-          const targetKey = issue.sourceKey;
-          pickBtn.addEventListener('click', () => {
-            openManualGifPicker(targetKey);
-          });
-          actionRow.appendChild(pickBtn);
-        }
-        li.appendChild(actionRow);
+    if (issue.nodeId || issue.canManualMatch) {
+      const actionRow = document.createElement('div');
+      actionRow.className = 'issue-actions';
+      if (issue.nodeId) {
+        const locBtn = document.createElement('button');
+        locBtn.type = 'button';
+        locBtn.className = 'btn-mini';
+        locBtn.textContent = '위치 보기';
+        const targetId = issue.nodeId;
+        locBtn.addEventListener('click', () => {
+          postToMain({ type: 'focus-node', nodeId: targetId });
+        });
+        actionRow.appendChild(locBtn);
       }
+      if (issue.canManualMatch && issue.sourceKey) {
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'btn-mini';
+        pickBtn.textContent = '로컬 GIF 지정';
+        const targetKey = issue.sourceKey;
+        pickBtn.addEventListener('click', () => {
+          openManualGifPicker(targetKey);
+        });
+        actionRow.appendChild(pickBtn);
+      }
+      li.appendChild(actionRow);
+    }
 
-      issuesList.appendChild(li);
+    return li;
+  };
+
+  if (errors.length > 0) {
+    issuesBox.classList.remove('hidden');
+    issuesList.replaceChildren();
+    for (const issue of errors) {
+      issuesList.appendChild(renderIssueItem(issue));
     }
   } else {
-    issuesCard.classList.add('hidden');
+    issuesBox.classList.add('hidden');
   }
 
-  planCard.classList.remove('hidden');
-  if (!currentPlan || !currentPlan.canExport) {
-    planCount.className = 'badge badge-err';
-    planCount.textContent = '차단됨';
-    planEmpty.classList.remove('hidden');
-    planList.replaceChildren();
+  const hasErrorBanner = errors.length > 0 || exportNotice?.tone === 'err';
+  reportBar.classList.toggle('hidden', !hasErrorBanner);
+
+  if (importantWarnings.length > 0) {
+    warningsSection.classList.remove('hidden');
+    warningsCount.textContent = `${importantWarnings.length}건`;
+    warningsToggleBtn.setAttribute('aria-expanded', String(warningsOpen));
+    warningsChevron.classList.toggle('is-open', warningsOpen);
+    warningsContent.classList.toggle('hidden', !warningsOpen);
+    warningsList.replaceChildren();
+    for (const warn of importantWarnings) {
+      warningsList.appendChild(renderIssueItem(warn));
+    }
   } else {
-    planCount.className = 'badge badge-ok';
-    planCount.textContent = `${currentPlan.items.length}개`;
+    warningsSection.classList.add('hidden');
+  }
+
+  // "> Preview" disclosure section
+  previewSection.classList.remove('hidden');
+  previewToggleBtn.setAttribute('aria-expanded', String(previewOpen));
+  previewChevron.classList.toggle('is-open', previewOpen);
+  previewContent.classList.toggle('hidden', !previewOpen);
+
+  if (currentPlan && currentPlan.canExport) {
+    const gifCount = currentPlan.items.filter((i) => i.kind === 'gif').length;
+    const gifText = gifCount > 0 ? ` · GIF ${gifCount}` : '';
+    previewSummary.textContent = `${currentPlan.items.length} files${gifText} · ${formatNum(currentPlan.outputWidth)}w`;
     planEmpty.classList.add('hidden');
     planList.replaceChildren();
     for (const item of currentPlan.items) {
-      planList.appendChild(renderPlanRow(item));
+      planList.appendChild(renderPlanRow(item, currentPlan));
     }
+  } else {
+    previewSummary.textContent = '확인 필요';
+    planEmpty.classList.remove('hidden');
+    planList.replaceChildren();
   }
 
+  // Manual fills inside settings panel
   if (report.fills.length > 0) {
-    manualFillsDetails.classList.remove('hidden');
-    fillsCount.textContent = `${report.fills.length}건`;
+    manualFillsSection.classList.remove('hidden');
+    fillsCount.textContent = String(report.fills.length);
     fillsList.replaceChildren();
     for (const fill of report.fills) {
       fillsList.appendChild(renderFillRow(fill));
     }
   } else {
-    manualFillsDetails.classList.add('hidden');
+    manualFillsSection.classList.add('hidden');
   }
+
+  requestAutoResize();
 }
 
-function startExportJob(): void {
+async function startExportJob(): Promise<void> {
   const report = currentReport;
   const plan = currentPlan;
-  if (!report || report.status !== 'ok' || !report.frameId || !report.snapshotHash || !plan || !plan.canExport) {
+  if (
+    !report ||
+    report.status !== 'ok' ||
+    !report.frameId ||
+    !report.snapshotHash ||
+    !plan ||
+    !plan.canExport
+  ) {
     return;
   }
 
@@ -656,9 +790,26 @@ function startExportJob(): void {
   readyZipFilename = plan.zipFilename;
   uiPhase = 'preparing';
   exportNotice = null;
-  recordDebugLog('export-start', { jobId, itemCount: plan.items.length, zipFilename: plan.zipFilename });
+  recordDebugLog('export-start', {
+    jobId,
+    itemCount: plan.items.length,
+    outputWidth: plan.outputWidth,
+    scale: plan.scale,
+    staticFormat: plan.staticFormat,
+    zipFilename: plan.zipFilename,
+  });
+
+  progressLabel.textContent = '내보내기 준비 중...';
+  progressCount.textContent = `0 / ${plan.items.length}`;
+  progressFill.style.width = '0%';
+  renderAll();
+
+  const frameResizer = createCanvasFrameResizer();
 
   for (const item of plan.items) {
+    if (activeJobId !== jobId) {
+      return;
+    }
     if (item.kind === 'gif' && item.sourceKind === 'manual') {
       const manual = manualMatches.get(item.sourceKey);
       if (!manual || !manual.confirmed) {
@@ -669,27 +820,51 @@ function startExportJob(): void {
         renderAll();
         return;
       }
-      activeJobTotalBytes += manual.bytes.byteLength;
-      if (activeJobTotalBytes > MAX_ZIP_TOTAL_BYTES) {
+
+      if (item.hasOverlay || item.hasTransparency) {
+        // Main thread will render overlay/background PNGs and send export-item-ready.
+        continue;
+      }
+
+      try {
+        const resized = await resizeGifBytesAsync(manual.bytes, plan.outputWidth, {
+          resizeFrame: frameResizer,
+          onProgress: async (frameIdx, totalFrames) => {
+            progressLabel.textContent = `GIF 너비 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
+            await yieldFrame();
+          },
+        });
+        if (activeJobId !== jobId) {
+          return;
+        }
+        activeJobTotalBytes += resized.bytes.byteLength;
+        if (activeJobTotalBytes > MAX_ZIP_TOTAL_BYTES) {
+          resetExportState({
+            tone: 'err',
+            text: '총 출력 용량이 안전한 ZIP 메모리 예산을 초과해 작업을 중단했습니다.',
+          });
+          renderAll();
+          return;
+        }
+        activeJobEntries.set(item.index, {
+          name: item.filename,
+          data: resized.bytes,
+          crc32: crc32(resized.bytes),
+        });
+      } catch (err) {
         resetExportState({
           tone: 'err',
-          text: '총 출력 용량이 안전한 ZIP 메모리 예산을 초과해 작업을 중단했습니다.',
+          text: `GIF 리사이즈 오류(${item.filename}): ${err instanceof Error ? err.message : String(err)}`,
         });
         renderAll();
         return;
       }
-      activeJobEntries.set(item.index, {
-        name: item.filename,
-        data: manual.bytes,
-        crc32: crc32(manual.bytes),
-      });
     }
   }
 
-  progressLabel.textContent = '내보내기 준비 중...';
-  progressCount.textContent = `0 / ${plan.items.length}`;
-  progressFill.style.width = '0%';
-  renderAll();
+  if (activeJobId !== jobId) {
+    return;
+  }
 
   const requestItems: ExportJobRequestItem[] = plan.items.map((item) =>
     item.kind === 'jpeg'
@@ -708,8 +883,13 @@ function startExportJob(): void {
           filename: item.filename,
           sourceKey: item.sourceKey,
           imageHash: item.imageHash,
+          nodeId: item.nodeId,
           nodeName: item.nodeName,
           sourceKind: item.sourceKind,
+          top: item.top,
+          bottom: item.bottom,
+          hasOverlay: item.hasOverlay,
+          hasTransparency: item.hasTransparency,
         },
   );
 
@@ -721,40 +901,160 @@ function startExportJob(): void {
     expectedSnapshotHash: report.snapshotHash,
     frameWidth: plan.frameWidth,
     frameHeight: plan.frameHeight,
+    scale: plan.scale,
+    staticFormat: plan.staticFormat,
     items: requestItems,
   });
 }
 
-reanalyzeBtn.addEventListener('click', () => {
-  if (uiPhase === 'preparing') {
+async function handleExportItemReady(
+  msg: Extract<MainToUiMessage, { type: 'export-item-ready' }>,
+): Promise<void> {
+  if (msg.jobId !== activeJobId || !activeJobPlan) {
     return;
   }
+
+  const jobId = msg.jobId;
+  const plan = activeJobPlan;
+  let finalBytes = msg.bytes;
+
+  if (msg.kind === 'gif') {
+    try {
+      let sourceGifBytes = msg.bytes;
+      if (sourceGifBytes.byteLength === 0) {
+        const planItem = plan.items.find((it) => it.index === msg.index);
+        if (planItem && planItem.kind === 'gif' && planItem.sourceKind === 'manual') {
+          const manual = manualMatches.get(planItem.sourceKey);
+          if (!manual) {
+            throw new Error(`직접 지정된 GIF(${msg.filename}) 데이터를 찾을 수 없습니다.`);
+          }
+          sourceGifBytes = manual.bytes;
+        }
+      }
+
+      const overlayDecoded = msg.overlayPng ? await decodePngToRgba(msg.overlayPng) : null;
+      const bgDecoded = msg.backgroundPng ? await decodePngToRgba(msg.backgroundPng) : null;
+
+      const frameResizer = createCanvasFrameResizer();
+      const resized = await resizeGifBytesAsync(sourceGifBytes, plan.outputWidth, {
+        resizeFrame: frameResizer,
+        backgroundRgba: bgDecoded?.rgba,
+        overlayRgba: overlayDecoded?.rgba,
+        overlayWidth: overlayDecoded?.width,
+        overlayHeight: overlayDecoded?.height,
+        onProgress: async (frameIdx, totalFrames) => {
+          if (activeJobId !== jobId) return;
+          const verb = overlayDecoded || bgDecoded ? 'GIF 합성·리사이즈' : 'GIF 너비 맞춤';
+          progressLabel.textContent = `${verb}: ${msg.filename} (${frameIdx}/${totalFrames})`;
+          await yieldFrame();
+        },
+      });
+      if (activeJobId !== jobId) {
+        return;
+      }
+      finalBytes = resized.bytes;
+      if (resized.resized) {
+        recordDebugLog('gif-resized', {
+          filename: msg.filename,
+          width: resized.width,
+          height: resized.height,
+          bytes: resized.bytes.byteLength,
+        });
+      }
+    } catch (err) {
+      postToMain({ type: 'cancel-export', jobId });
+      cancelExportBtn.disabled = false;
+      resetExportState({
+        tone: 'err',
+        text: `GIF 너비 맞춤 실패(${msg.filename}): ${err instanceof Error ? err.message : String(err)}`,
+      });
+      renderAll();
+      return;
+    }
+  }
+
+  if (activeJobId !== jobId) {
+    return;
+  }
+
+  activeJobTotalBytes += finalBytes.byteLength;
+  if (activeJobTotalBytes > MAX_ZIP_TOTAL_BYTES) {
+    postToMain({ type: 'cancel-export', jobId });
+    cancelExportBtn.disabled = false;
+    recordDebugLog('export-budget-exceeded', { totalBytes: activeJobTotalBytes });
+    resetExportState({
+      tone: 'err',
+      text: '총 출력 용량이 안전한 ZIP 메모리 예산을 초과해 작업을 중단했습니다.',
+    });
+    renderAll();
+    return;
+  }
+
+  activeJobEntries.set(msg.index, {
+    name: msg.filename,
+    data: finalBytes,
+    crc32: crc32(finalBytes),
+  });
+  postToMain({
+    type: 'export-item-ack',
+    jobId,
+    index: msg.index,
+  });
+}
+
+// Event Listeners
+reanalyzeBtn.addEventListener('click', () => {
+  if (uiPhase === 'preparing') return;
   resetExportState();
   postToMain({ type: 'analyze-selection' });
 });
 
+moreSettingsBtn.addEventListener('click', () => {
+  settingsOpen = !settingsOpen;
+  renderAll();
+});
+
+previewToggleBtn.addEventListener('click', () => {
+  previewOpen = !previewOpen;
+  renderAll();
+});
+
+warningsToggleBtn.addEventListener('click', () => {
+  warningsOpen = !warningsOpen;
+  renderAll();
+});
+
+scaleSelect.addEventListener('change', () => {
+  if (uiPhase === 'ready-to-download') resetExportState();
+  renderAll();
+});
+
+formatSelect.addEventListener('change', () => {
+  if (uiPhase === 'ready-to-download') resetExportState();
+  renderAll();
+});
+
+splitGifsCheckbox.addEventListener('change', () => {
+  if (uiPhase === 'ready-to-download') resetExportState();
+  renderAll();
+});
+
 maxHeightEnabled.addEventListener('change', () => {
-  if (uiPhase === 'ready-to-download') {
-    resetExportState();
-  }
+  if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
 
 maxHeightInput.addEventListener('input', () => {
-  if (uiPhase === 'ready-to-download') {
-    resetExportState();
-  }
+  if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
 
-prepareZipBtn.addEventListener('click', () => {
-  startExportJob();
+exportBtn.addEventListener('click', () => {
+  void startExportJob();
 });
 
 cancelExportBtn.addEventListener('click', () => {
-  if (!activeJobId) {
-    return;
-  }
+  if (!activeJobId) return;
   const cancellingId = activeJobId;
   progressLabel.textContent = '취소하는 중...';
   cancelExportBtn.disabled = true;
@@ -770,13 +1070,23 @@ resetExportBtn.addEventListener('click', () => {
   renderAll();
 });
 
+copyReportBtn.addEventListener('click', async () => {
+  const text = buildCompactReportText();
+  const ok = await copyTextToClipboard(text);
+  const prev = copyReportBtn.textContent;
+  copyReportBtn.textContent = ok ? '복사됨 ✓' : '복사 실패';
+  setTimeout(() => {
+    copyReportBtn.textContent = prev || '리포트 복사';
+  }, 2000);
+});
+
 copyDebugBtn.addEventListener('click', async () => {
   const json = buildDebugSnapshotJson();
   const ok = await copyTextToClipboard(json);
   if (ok) {
-    showDebugNotice('ok', '디버그 정보(JSON)를 클립보드에 복사했습니다.');
+    showDebugNotice('ok', '디버그 JSON을 복사했습니다.');
   } else {
-    showDebugNotice('warn', '클립보드 복사에 실패했습니다. “JSON 저장” 버튼을 이용해 주세요.');
+    showDebugNotice('warn', '복사에 실패했습니다. JSON 저장을 이용해 주세요.');
   }
 });
 
@@ -798,7 +1108,7 @@ saveDebugBtn.addEventListener('click', () => {
   anchor.click();
   anchor.remove();
 
-  showDebugNotice('ok', `${base}-debug.json 파일을 저장했습니다.`);
+  showDebugNotice('ok', `${base}-debug.json 저장 완료`);
   setTimeout(() => {
     if (activeDebugBlobUrl === url) {
       URL.revokeObjectURL(url);
@@ -816,14 +1126,16 @@ manualGifFileInput.addEventListener('change', async () => {
   }
 
   const fill = currentReport.fills.find((f) => f.sourceKey === targetKey);
-  if (!fill) {
-    return;
-  }
+  if (!fill) return;
 
   const buffer = await file.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   const inspection = inspectGifBytes(bytes);
-  recordDebugLog('manual-gif-selected', { sourceKey: targetKey, fileName: file.name, ok: inspection.ok });
+  recordDebugLog('manual-gif-selected', {
+    sourceKey: targetKey,
+    fileName: file.name,
+    ok: inspection.ok,
+  });
 
   manualMatches.set(targetKey, {
     sourceKey: targetKey,
@@ -834,7 +1146,7 @@ manualGifFileInput.addEventListener('change', async () => {
     confirmed: false,
   });
 
-  manualFillsDetails.open = true;
+  settingsOpen = true;
   if (uiPhase === 'ready-to-download') {
     resetExportState();
   }
@@ -849,11 +1161,16 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
+if (typeof ResizeObserver !== 'undefined') {
+  const ro = new ResizeObserver(() => {
+    requestAutoResize();
+  });
+  ro.observe(appEl);
+}
+
 window.addEventListener('message', (event: MessageEvent) => {
   const msg = event.data?.pluginMessage as MainToUiMessage | undefined;
-  if (!msg) {
-    return;
-  }
+  if (!msg) return;
 
   switch (msg.type) {
     case 'selection-report':
@@ -886,9 +1203,7 @@ window.addEventListener('message', (event: MessageEvent) => {
       break;
 
     case 'export-progress': {
-      if (msg.jobId !== activeJobId || !activeJobPlan) {
-        return;
-      }
+      if (msg.jobId !== activeJobId || !activeJobPlan) return;
       const total = Math.max(1, msg.total);
       const pct = Math.min(100, Math.round((msg.currentIndex / total) * 100));
       const stageText =
@@ -896,48 +1211,19 @@ window.addEventListener('message', (event: MessageEvent) => {
           ? '이미지 준비 중...'
           : msg.stage === 'reading-gif'
             ? `GIF 추출 중: ${msg.filename}`
-            : `JPG 생성 중: ${msg.filename}`;
+            : `${activeJobPlan.staticFormat} 생성 중: ${msg.filename}`;
       progressLabel.textContent = stageText;
       progressCount.textContent = `${msg.currentIndex} / ${msg.total}`;
       progressFill.style.width = `${pct}%`;
       break;
     }
 
-    case 'export-item-ready': {
-      if (msg.jobId !== activeJobId || !activeJobPlan) {
-        return;
-      }
-      activeJobTotalBytes += msg.bytes.byteLength;
-      if (activeJobTotalBytes > MAX_ZIP_TOTAL_BYTES) {
-        const failedJobId = msg.jobId;
-        postToMain({ type: 'cancel-export', jobId: failedJobId });
-        cancelExportBtn.disabled = false;
-        recordDebugLog('export-budget-exceeded', { totalBytes: activeJobTotalBytes });
-        resetExportState({
-          tone: 'err',
-          text: '총 출력 용량이 안전한 ZIP 메모리 예산을 초과해 작업을 중단했습니다.',
-        });
-        renderAll();
-        return;
-      }
-
-      activeJobEntries.set(msg.index, {
-        name: msg.filename,
-        data: msg.bytes,
-        crc32: crc32(msg.bytes),
-      });
-      postToMain({
-        type: 'export-item-ack',
-        jobId: msg.jobId,
-        index: msg.index,
-      });
+    case 'export-item-ready':
+      void handleExportItemReady(msg);
       break;
-    }
 
     case 'export-complete': {
-      if (msg.jobId !== activeJobId || !activeJobPlan) {
-        return;
-      }
+      if (msg.jobId !== activeJobId || !activeJobPlan) return;
       const plan = activeJobPlan;
       const orderedEntries: StoreZipEntry[] = [];
       for (const item of plan.items) {
@@ -971,9 +1257,10 @@ window.addEventListener('message', (event: MessageEvent) => {
         });
         exportNotice = {
           tone: 'ok',
-          text: `${orderedEntries.length}개 파일(${readyZipFilename})이 준비되었습니다.`,
+          text: `${orderedEntries.length}개 파일 (${formatNum(plan.outputWidth)}px) 저장 완료`,
         };
         renderAll();
+        triggerReadyZipDownload();
       } catch (err) {
         cancelExportBtn.disabled = false;
         recordDebugLog('zip-assembly-error', String(err));
@@ -987,23 +1274,16 @@ window.addEventListener('message', (event: MessageEvent) => {
     }
 
     case 'export-cancelled': {
-      if (msg.jobId !== activeJobId) {
-        return;
-      }
+      if (msg.jobId !== activeJobId) return;
       cancelExportBtn.disabled = false;
       recordDebugLog('export-cancelled', { jobId: msg.jobId });
-      resetExportState({
-        tone: 'warn',
-        text: '내보내기를 취소했습니다.',
-      });
+      resetExportState({ tone: 'warn', text: '내보내기를 취소했습니다.' });
       renderAll();
       break;
     }
 
     case 'export-failed': {
-      if (msg.jobId !== activeJobId) {
-        return;
-      }
+      if (msg.jobId !== activeJobId) return;
       cancelExportBtn.disabled = false;
       if (msg.stale && currentReport) {
         currentReport = { ...currentReport, stale: true };
@@ -1014,10 +1294,7 @@ window.addEventListener('message', (event: MessageEvent) => {
         stale: msg.stale,
       });
       const prefix = msg.filename ? `[${msg.filename}] ` : '';
-      resetExportState({
-        tone: 'err',
-        text: `${prefix}${msg.message}`,
-      });
+      resetExportState({ tone: 'err', text: `${prefix}${msg.message}` });
       renderAll();
       break;
     }

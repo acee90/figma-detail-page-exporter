@@ -8,6 +8,7 @@ export const MAX_JPEG_PIXEL_AREA = 32_000_000;
 export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
 export type GifSourceKind = 'auto' | 'manual';
+export type StaticExportFormat = 'JPG' | 'PNG';
 
 export interface GifPlacementInput {
   sourceKey: string;
@@ -81,6 +82,8 @@ export type ExportPlanItem =
       imageHash: string;
       sourceKind: GifSourceKind;
       manualFileName: string | null;
+      hasOverlay: boolean;
+      hasTransparency: boolean;
     };
 
 export interface ExportPlanInput {
@@ -93,6 +96,9 @@ export interface ExportPlanInput {
   maxStaticHeight: number | null;
   verifiedMaxJpegHeight?: number;
   unconfirmedManualSourceKeys?: readonly string[];
+  scale?: number;
+  staticFormat?: StaticExportFormat;
+  splitGifs?: boolean;
 }
 
 export interface ExportPlan {
@@ -100,6 +106,9 @@ export interface ExportPlan {
   zipFilename: string;
   frameWidth: number;
   frameHeight: number;
+  scale: number;
+  staticFormat: StaticExportFormat;
+  outputWidth: number;
   verifiedMaxJpegHeight: number;
   effectiveMaxJpegHeight: number;
   userMaxStaticHeight: number | null;
@@ -134,13 +143,21 @@ function describeTransparencyIssue(issue: GifTransparencyIssue): string {
 }
 
 /**
- * Returns the maximum verified JPEG height (in px) for the given frame width.
+ * Returns the maximum verified static slice height (in frame px) for the given frame width and scale.
  */
-export function getVerifiedMaxJpegHeight(frameWidth: number): number {
-  if (!Number.isFinite(frameWidth) || frameWidth <= 0 || frameWidth > MAX_FRAME_WIDTH) {
+export function getVerifiedMaxJpegHeight(frameWidth: number, scale = 1): number {
+  if (!Number.isFinite(frameWidth) || frameWidth <= 0 || !Number.isFinite(scale) || scale <= 0) {
     return 0;
   }
-  return Math.min(MAX_VERIFIED_JPEG_HEIGHT, Math.floor(MAX_JPEG_PIXEL_AREA / frameWidth));
+  const scaledWidth = Math.round(frameWidth * scale);
+  if (scaledWidth <= 0 || scaledWidth > MAX_FRAME_WIDTH) {
+    return 0;
+  }
+  const maxScaledHeight = Math.min(
+    MAX_VERIFIED_JPEG_HEIGHT,
+    Math.floor(MAX_JPEG_PIXEL_AREA / scaledWidth),
+  );
+  return Math.max(0, Math.floor(maxScaledHeight / scale));
 }
 
 /**
@@ -188,9 +205,18 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     });
   };
 
+  const scale =
+    input.scale !== undefined && Number.isFinite(input.scale) && input.scale > 0
+      ? input.scale
+      : 1;
+  const staticFormat: StaticExportFormat = input.staticFormat === 'PNG' ? 'PNG' : 'JPG';
+  const splitGifs = input.splitGifs !== false;
+
   const frameWidth = Math.round(input.frameWidth);
   const frameHeight = Math.round(input.frameHeight);
-  const computedVerifiedMax = input.verifiedMaxJpegHeight ?? getVerifiedMaxJpegHeight(frameWidth);
+  const outputWidth = Math.max(0, Math.round(frameWidth * scale));
+  const computedVerifiedMax =
+    input.verifiedMaxJpegHeight ?? getVerifiedMaxJpegHeight(frameWidth, scale);
   const verifiedMaxJpegHeight = Math.max(0, Math.floor(computedVerifiedMax));
 
   let rootValid = true;
@@ -204,7 +230,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       '루트 상세페이지 프레임이 회전·기울임·반전되어 있습니다. 축에 정렬된 프레임을 선택하세요.',
     );
   }
-  if (!isNearInteger(input.frameWidth) || !isNearInteger(input.frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
+  if (!Number.isFinite(input.frameWidth) || !Number.isFinite(input.frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
     rootValid = false;
     pushError(
       'root-invalid-dimensions',
@@ -212,6 +238,14 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       input.frameName,
       null,
       `루트 프레임 크기(${input.frameWidth}×${input.frameHeight})는 양의 정수 픽셀이어야 합니다.`,
+    );
+  } else if (!isNearInteger(input.frameWidth) || !isNearInteger(input.frameHeight)) {
+    pushWarning(
+      'root-fractional-dimensions-rounded',
+      null,
+      input.frameName,
+      null,
+      `루트 프레임 소수점 크기(${input.frameWidth.toFixed(2)}×${input.frameHeight.toFixed(2)})를 정수(${frameWidth}×${frameHeight} px)로 반올림해 내보냅니다.`,
     );
   }
   if (rootValid && verifiedMaxJpegHeight < 1) {
@@ -242,14 +276,17 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
           null,
           null,
           null,
-          `요청한 최대 높이(${input.maxStaticHeight.toLocaleString('en-US')} px)가 현재 폭의 렌더러 검증 상한(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)을 넘어 유효 상한으로 제한됩니다.`,
+          `요청한 최대 높이(${input.maxStaticHeight.toLocaleString('en-US')} px)가 최대 안전 세로 높이(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)를 넘어 해당 값으로 제한됩니다.`,
         );
       }
       effectiveMaxJpegHeight = Math.min(input.maxStaticHeight, verifiedMaxJpegHeight);
     }
   }
 
-  for (const strokeNodeName of input.unsupportedImageStrokeNodes ?? []) {
+  const activeGifCandidates = splitGifs ? input.gifCandidates : [];
+  const activeStrokeNodes = splitGifs ? (input.unsupportedImageStrokeNodes ?? []) : [];
+
+  for (const strokeNodeName of activeStrokeNodes) {
     pushError(
       'unsupported-image-stroke',
       null,
@@ -261,7 +298,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
 
   const validGifs: ValidatedGifInterval[] = [];
 
-  for (const candidate of input.gifCandidates) {
+  for (const candidate of activeGifCandidates) {
     let candidateOk = true;
     const itemWarnings: string[] = [];
 
@@ -300,13 +337,14 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         true,
       );
     } else if (candidate.gifInspection.transparencyIssue !== null) {
-      candidateOk = false;
-      pushError(
+      const msg = `“${candidate.nodeName}”은 투명 GIF입니다. 배경과 합성하여 불투명 GIF로 내보냅니다.`;
+      itemWarnings.push(msg);
+      pushWarning(
         'gif-transparent',
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”은 ${describeTransparencyIssue(candidate.gifInspection.transparencyIssue)} 불투명 GIF만 지원합니다.`,
+        msg,
       );
     }
 
@@ -460,8 +498,8 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     const layerWidth = candidate.localRight - candidate.localLeft;
     const isFullWidth =
       rootValid &&
-      Math.abs(candidate.localLeft) <= COORD_EPSILON &&
-      Math.abs(candidate.localRight - frameWidth) <= COORD_EPSILON;
+      Math.abs(candidate.localLeft) <= 0.5 + COORD_EPSILON &&
+      Math.abs(candidate.localRight - frameWidth) <= 0.5 + COORD_EPSILON;
     const isIntegerVertical =
       isNearInteger(candidate.localTop) && isNearInteger(candidate.localBottom);
     const roundedTop = Math.round(candidate.localTop);
@@ -507,24 +545,24 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     if (candidate.gifInspection && candidate.gifInspection.ok && isFullWidth && roundedLayerHeight > 0) {
       const gifW = candidate.gifInspection.width;
       const gifH = candidate.gifInspection.height;
-      const intLayerW = frameWidth;
-      const intLayerH = roundedLayerHeight;
 
-      if (intLayerW !== gifW || intLayerH !== gifH) {
-        const msg = `“${candidate.nodeName}” 크기(${intLayerW}×${intLayerH} px)가 원본 GIF(${gifW}×${gifH} px)와 다릅니다. 원본 GIF 바이트를 리사이즈 없이 그대로 저장하므로 게시처 표시 크기를 확인하세요.`;
+      if (outputWidth > 0 && outputWidth !== gifW) {
+        const resizedH = Math.max(1, Math.round(gifH * (outputWidth / gifW)));
+        const msg = `“${candidate.nodeName}” 원본 GIF(${gifW}×${gifH} px)의 너비를 출력 폭(${outputWidth}×${resizedH} px)에 맞춰 자동 리사이즈합니다.`;
         itemWarnings.push(msg);
         pushWarning('gif-size-mismatch', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
       }
     }
 
     if (candidate.occludingLayerNames.length > 0) {
-      candidateOk = false;
-      pushError(
+      const msg = `“${candidate.nodeName}” 위의 레이어(${candidate.occludingLayerNames.join(', ')})를 GIF 위에 자동 합성합니다.`;
+      itemWarnings.push(msg);
+      pushWarning(
         'gif-occluded-by-foreground',
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 위를 다른 레이어(${candidate.occludingLayerNames.join(', ')})가 가리고 있습니다.`,
+        msg,
       );
     }
 
@@ -568,6 +606,9 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       zipFilename,
       frameWidth: Math.max(0, frameWidth),
       frameHeight: Math.max(0, frameHeight),
+      scale,
+      staticFormat,
+      outputWidth,
       verifiedMaxJpegHeight,
       effectiveMaxJpegHeight: Math.max(0, effectiveMaxJpegHeight),
       userMaxStaticHeight: input.maxStaticHeight,
@@ -603,7 +644,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       const chunkWarnings: string[] = [];
       if (hitVerifiedLimit) {
         chunkWarnings.push(
-          `렌더러 검증 최대 높이(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)에 따라 정적 구간을 자동 분할했습니다.`,
+          `세로 높이가 최대 한도(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)를 초과해 자동 분할되었습니다.`,
         );
       }
       rawItems.push({
@@ -638,6 +679,8 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       imageHash: gif.candidate.imageHash,
       sourceKind: gif.candidate.sourceKind,
       manualFileName: gif.candidate.manualFileName,
+      hasOverlay: gif.candidate.occludingLayerNames.length > 0,
+      hasTransparency: gif.candidate.gifInspection?.ok === true && gif.candidate.gifInspection.transparencyIssue !== null,
     });
     cursor = gif.bottom;
   }
@@ -649,14 +692,15 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       null,
       null,
-      `긴 정적 구간이 현재 폭(${frameWidth} px)의 렌더러 검증 상한(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)을 초과하여 자동으로 여러 장의 JPG로 분할됩니다.`,
+      `정적 구간의 세로 높이가 최대 한도(${verifiedMaxJpegHeight.toLocaleString('en-US')} px)를 초과해 여러 장의 ${staticFormat}로 자동 분할됩니다.`,
     );
   }
 
   const digits = Math.max(2, String(rawItems.length).length);
+  const staticExt = staticFormat === 'PNG' ? 'png' : 'jpg';
   const items: ExportPlanItem[] = rawItems.map((item, idx) => {
     const index = idx + 1;
-    const ext = item.kind === 'gif' ? 'gif' : 'jpg';
+    const ext = item.kind === 'gif' ? 'gif' : staticExt;
     const filename = `export-${String(index).padStart(digits, '0')}.${ext}`;
     return {
       ...item,
@@ -695,6 +739,9 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     zipFilename,
     frameWidth,
     frameHeight,
+    scale,
+    staticFormat,
+    outputWidth,
     verifiedMaxJpegHeight,
     effectiveMaxJpegHeight,
     userMaxStaticHeight: input.maxStaticHeight,

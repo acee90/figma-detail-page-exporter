@@ -3,6 +3,41 @@ export interface JpegDimensions {
   height: number;
 }
 
+/**
+ * Reads pixel dimensions from a PNG byte stream (IHDR chunk).
+ */
+export function readPngDimensions(bytes: Uint8Array): JpegDimensions | null {
+  if (
+    bytes.length < 24 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return null;
+  }
+  const width =
+    (((bytes[16] ?? 0) << 24) |
+      ((bytes[17] ?? 0) << 16) |
+      ((bytes[18] ?? 0) << 8) |
+      (bytes[19] ?? 0)) >>>
+    0;
+  const height =
+    (((bytes[20] ?? 0) << 24) |
+      ((bytes[21] ?? 0) << 16) |
+      ((bytes[22] ?? 0) << 8) |
+      (bytes[23] ?? 0)) >>>
+    0;
+  if (width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
 function isSofMarker(marker: number): boolean {
   return (
     (marker >= 0xc0 && marker <= 0xc3) ||

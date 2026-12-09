@@ -3,53 +3,95 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>상세페이지 순차 내보내기</title>
+    <title>Export+</title>
     <!-- INLINE_STYLE -->
   </head>
   <body>
-    <main class="app">
-      <header class="app-header">
-        <div>
-          <h1>상세페이지 순차 내보내기</h1>
-          <p class="subtitle">GIF 구간은 원본으로, 나머지는 JPG로 자동 분할합니다</p>
+    <main id="app" class="app">
+      <!-- Native Figma Export Header -->
+      <header class="export-header">
+        <div class="header-title-group">
+          <h1 class="header-title">Export</h1>
+          <span id="gif-mode-pill" class="mode-pill" title="GIF 레이어 자동 분할 및 너비 맞춤">GIF+</span>
         </div>
-        <button id="reanalyze-btn" class="btn btn-secondary" type="button">다시 분석</button>
+        <button
+          id="reanalyze-btn"
+          class="icon-btn"
+          type="button"
+          title="선택 프레임 다시 분석"
+          aria-label="다시 분석"
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.75v2.75h-2.75"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
       </header>
 
-      <section class="card" aria-labelledby="selection-heading">
-        <div class="card-header">
-          <h2 id="selection-heading">선택된 프레임</h2>
-          <span id="selection-badge" class="badge badge-neutral">대기 중</span>
+      <!-- Export Controls Row (Scale / Format / More ...) -->
+      <section class="export-row" aria-label="Export settings">
+        <div class="select-wrap select-scale">
+          <select id="scale-select" class="figma-select figma-select-filled" aria-label="Export scale">
+            <option value="0.5">0.5x</option>
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+            <option value="3">3x</option>
+            <option value="4">4x</option>
+          </select>
+          <svg class="select-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+            <path d="M1.5 2.75L4 5.25L6.5 2.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </div>
-        <p id="selection-message" class="status-text">선택 상태를 불러오는 중입니다...</p>
-        <dl id="frame-meta" class="meta-grid hidden">
-          <div>
-            <dt>프레임</dt>
-            <dd id="meta-name">-</dd>
-          </div>
-          <div>
-            <dt>크기 (px)</dt>
-            <dd id="meta-size">-</dd>
-          </div>
-          <div class="meta-span-2">
-            <dt>ZIP 파일명</dt>
-            <dd id="meta-zip">-</dd>
-          </div>
-        </dl>
-        <p id="stale-warning" class="notice notice-warn hidden"></p>
-        <p id="mixed-warning" class="notice notice-warn hidden"></p>
+
+        <div class="select-wrap select-format">
+          <select id="format-select" class="figma-select figma-select-outlined" aria-label="Export format">
+            <option value="JPG" selected>JPEG</option>
+            <option value="PNG">PNG</option>
+          </select>
+          <svg class="select-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+            <path d="M1.5 2.75L4 5.25L6.5 2.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+
+        <button
+          id="more-settings-btn"
+          class="icon-btn"
+          type="button"
+          title="Export+ 세부 옵션"
+          aria-expanded="false"
+          aria-controls="more-settings-panel"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="3.5" cy="8" r="1.2" fill="currentColor" />
+            <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+            <circle cx="12.5" cy="8" r="1.2" fill="currentColor" />
+          </svg>
+        </button>
       </section>
 
-      <section id="export-controls-card" class="card hidden" aria-labelledby="export-heading">
-        <div class="card-header">
-          <h2 id="export-heading">내보내기</h2>
-          <span id="plan-summary-badge" class="badge badge-neutral">0개 파일</span>
-        </div>
+      <!-- Collapsible Advanced Settings Popover (toggled by ...) -->
+      <section id="more-settings-panel" class="settings-panel hidden" aria-label="세부 설정">
+        <label class="setting-toggle">
+          <input id="split-gifs-checkbox" type="checkbox" checked />
+          <span class="setting-toggle-text">
+            <strong>GIF 구분 자동 분할</strong>
+            <small>GIF 위·아래를 정적 이미지로 나누고 너비를 동일하게 맞춤</small>
+          </span>
+        </label>
 
-        <div class="option-row">
-          <label class="checkbox-label" for="max-height-enabled">
+        <div class="setting-divider"></div>
+
+        <div class="setting-row">
+          <label class="setting-inline-label" for="max-height-enabled">
             <input id="max-height-enabled" type="checkbox" />
-            <span>긴 이미지 최대 높이 제한 (JPG만 분할)</span>
+            <span>정적 최대 높이</span>
           </label>
           <div class="height-input-group">
             <input
@@ -66,63 +108,115 @@
         </div>
         <p id="limit-helper" class="help-text"></p>
 
+        <div id="manual-fills-section" class="manual-fills-section hidden">
+          <div class="setting-divider"></div>
+          <div class="sub-header">
+            <span>GIF 수동 지정</span>
+            <span id="fills-count" class="count-pill">0</span>
+          </div>
+          <ul id="fills-list" class="fills-list"></ul>
+        </div>
+
+        <div class="setting-divider"></div>
+        <div class="debug-row">
+          <span class="debug-label">진단</span>
+          <div class="debug-actions">
+            <button id="copy-debug-btn" class="btn-mini" type="button">JSON 복사</button>
+            <button id="save-debug-btn" class="btn-mini" type="button">JSON 저장</button>
+          </div>
+        </div>
+        <div id="debug-status" class="notice hidden"></div>
+      </section>
+
+      <!-- Primary Figma Export Button -->
+      <section class="export-action-area">
+        <button id="export-btn" class="figma-export-btn" type="button" disabled>
+          Export
+        </button>
+
         <div id="progress-box" class="progress-box hidden">
           <div class="progress-top">
-            <span id="progress-label">준비 중...</span>
-            <span id="progress-count">0 / 0</span>
+            <span id="progress-label" class="progress-label">준비 중...</span>
+            <span id="progress-count" class="progress-count">0 / 0</span>
           </div>
           <div class="progress-track">
             <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
           </div>
+          <button id="cancel-export-btn" class="btn-mini cancel-btn" type="button">취소</button>
         </div>
 
-        <div class="actions-row">
-          <button id="prepare-zip-btn" class="btn btn-primary" type="button">ZIP 준비</button>
-          <button id="cancel-export-btn" class="btn btn-secondary hidden" type="button">취소</button>
-          <button id="download-zip-btn" class="btn btn-primary hidden" type="button">ZIP 다운로드</button>
-          <button id="reset-export-btn" class="btn btn-secondary hidden" type="button">다시 준비</button>
+        <div id="download-row" class="download-row hidden">
+          <button id="download-zip-btn" class="figma-export-btn figma-export-btn-ready" type="button">
+            Download ZIP
+          </button>
+          <button id="reset-export-btn" class="icon-btn" type="button" title="초기화" aria-label="초기화">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </button>
         </div>
-        <div id="export-status" class="notice hidden"></div>
       </section>
 
-      <section id="issues-card" class="card hidden" aria-labelledby="issues-heading">
-        <div class="card-header">
-          <h2 id="issues-heading">확인 필요</h2>
-          <span id="issues-badge" class="badge badge-neutral">0건</span>
-        </div>
+      <!-- Compact Status / Error Banners -->
+      <p id="selection-hint" class="selection-hint hidden"></p>
+      <div id="stale-warning" class="notice notice-warn hidden"></div>
+      <div id="export-status" class="notice hidden"></div>
+
+      <section id="issues-box" class="issues-box hidden" aria-label="확인 필요">
         <ul id="issues-list" class="issues-list"></ul>
       </section>
 
-      <section id="plan-card" class="card hidden" aria-labelledby="plan-heading">
-        <div class="card-header">
-          <h2 id="plan-heading">출력 예정 파일</h2>
-          <span id="plan-count" class="badge badge-neutral">0개</span>
+      <div id="report-bar" class="report-bar hidden">
+        <span class="report-bar-label">오류가 해결되지 않나요?</span>
+        <button id="copy-report-btn" class="btn-mini" type="button">리포트 복사</button>
+      </div>
+
+      <section id="warnings-section" class="warnings-section hidden" aria-label="참고 안내">
+        <button
+          id="warnings-toggle-btn"
+          class="warnings-toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="warnings-content"
+        >
+          <span class="preview-toggle-left">
+            <svg id="warnings-chevron" class="preview-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+              <path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>참고 안내</span>
+          </span>
+          <span id="warnings-count" class="count-pill">0</span>
+        </button>
+        <div id="warnings-content" class="warnings-content hidden">
+          <ul id="warnings-list" class="issues-list"></ul>
         </div>
-        <div id="plan-empty" class="empty-state hidden">
-          위 안내 사항을 해결하면 출력 파일 목록이 표시됩니다.
-        </div>
-        <ul id="plan-list" class="plan-list"></ul>
       </section>
 
-      <details id="manual-fills-details" class="card subtle-details hidden">
-        <summary class="dev-summary">
-          <span>GIF 수동 지정 (원본 교체용)</span>
-          <span id="fills-count" class="badge badge-neutral">0건</span>
-        </summary>
-        <p class="help-text dev-help">
-          Figma가 GIF를 일반 이미지로 변환했거나 원본 GIF 파일로 직접 교체할 때 사용하세요.
-        </p>
-        <ul id="fills-list" class="fills-list"></ul>
-      </details>
+      <!-- Native Figma "> Preview" Disclosure -->
+      <section id="preview-section" class="preview-section hidden">
+        <button
+          id="preview-toggle-btn"
+          class="preview-toggle"
+          type="button"
+          aria-expanded="false"
+          aria-controls="preview-content"
+        >
+          <span class="preview-toggle-left">
+            <svg id="preview-chevron" class="preview-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+              <path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Preview</span>
+          </span>
+          <span id="preview-summary" class="preview-summary"></span>
+        </button>
 
-      <footer class="debug-footer">
-        <span class="debug-label">문제가 발생했나요?</span>
-        <div class="debug-actions">
-          <button id="copy-debug-btn" class="btn btn-small" type="button">디버그 정보 복사</button>
-          <button id="save-debug-btn" class="btn btn-small" type="button">JSON 저장</button>
+        <div id="preview-content" class="preview-content hidden">
+          <div id="plan-empty" class="empty-state hidden">
+            위 안내 사항을 해결하면 분할 목록이 표시됩니다.
+          </div>
+          <ul id="plan-list" class="plan-list"></ul>
         </div>
-      </footer>
-      <div id="debug-status" class="notice hidden"></div>
+      </section>
 
       <input id="manual-gif-file-input" class="hidden" type="file" accept="image/gif,.gif" />
     </main>

@@ -3,6 +3,8 @@ import {
   getVerifiedMaxJpegHeight,
   MAX_JPEG_PIXEL_AREA,
   readJpegDimensions,
+  readPngDimensions,
+  type StaticExportFormat,
 } from '../core';
 
 export const TEMP_PLUGIN_DATA_KEY = 'dpe_temp_export_job';
@@ -12,6 +14,8 @@ const knownTempNodeIds = new Set<string>();
 
 export interface JpegRenderSession {
   renderSegment(top: number, bottom: number): Promise<Uint8Array>;
+  renderGifOverlay(top: number, bottom: number, gifNodeId: string): Promise<Uint8Array>;
+  renderGifBackground(top: number, bottom: number, gifNodeId: string): Promise<Uint8Array>;
   dispose(): void;
 }
 
@@ -86,6 +90,8 @@ export async function createJpegRenderSession(
   jobId: string,
   frameWidth: number,
   frameHeight: number,
+  scale = 1,
+  staticFormat: StaticExportFormat = 'JPG',
 ): Promise<JpegRenderSession> {
   const page = figma.currentPage;
   const origin = computeOffCanvasIntegerOrigin(page);
@@ -138,15 +144,16 @@ export async function createJpegRenderSession(
     clone.opacity = 1;
 
     if (
-      Math.abs(clone.width - frameWidth) > COORD_EPSILON ||
-      Math.abs(clone.height - frameHeight) > COORD_EPSILON
+      Math.abs(clone.width - frameWidth) > 0.5 + COORD_EPSILON ||
+      Math.abs(clone.height - frameHeight) > 0.5 + COORD_EPSILON
     ) {
       throw new Error(
         `복제 프레임 크기(${clone.width}×${clone.height})가 원본(${frameWidth}×${frameHeight})과 일치하지 않습니다.`,
       );
     }
 
-    const maxVerifiedHeight = getVerifiedMaxJpegHeight(frameWidth);
+    const maxVerifiedHeight = getVerifiedMaxJpegHeight(frameWidth, scale);
+    const expectedWidth = Math.round(frameWidth * scale);
 
     const renderSegment = async (top: number, bottom: number): Promise<Uint8Array> => {
       if (wrapper.removed || clone.removed) {
@@ -154,15 +161,16 @@ export async function createJpegRenderSession(
       }
 
       const segmentHeight = bottom - top;
+      const expectedHeight = Math.round(segmentHeight * scale);
       if (segmentHeight <= 0 || !Number.isInteger(segmentHeight)) {
-        throw new Error(`유효하지 않은 JPEG 구간 높이입니다: [${top}, ${bottom})`);
+        throw new Error(`유효하지 않은 정적 구간 높이입니다: [${top}, ${bottom})`);
       }
       if (
         segmentHeight > maxVerifiedHeight ||
-        frameWidth * segmentHeight > MAX_JPEG_PIXEL_AREA
+        expectedWidth * expectedHeight > MAX_JPEG_PIXEL_AREA
       ) {
         throw new Error(
-          `정적 구간(${frameWidth}×${segmentHeight} px)이 렌더러 검증 상한(${frameWidth}×${maxVerifiedHeight} px)을 초과했습니다.`,
+          `정적 구간(${expectedWidth}×${expectedHeight} px)이 렌더러 검증 상한을 초과했습니다.`,
         );
       }
 
@@ -171,26 +179,198 @@ export async function createJpegRenderSession(
       clone.y = -top;
 
       const bytes = await wrapper.exportAsync({
-        format: 'JPG',
-        constraint: { type: 'SCALE', value: 1 },
+        format: staticFormat,
+        constraint: { type: 'SCALE', value: scale },
         contentsOnly: true,
         colorProfile: 'SRGB',
       });
 
-      const dimensions = readJpegDimensions(bytes);
+      const dimensions =
+        staticFormat === 'PNG' ? readPngDimensions(bytes) : readJpegDimensions(bytes);
       if (!dimensions) {
-        throw new Error(`생성된 JPEG 헤더에서 이미지 크기를 읽지 못했습니다 ([${top}, ${bottom})).`);
-      }
-      if (dimensions.width !== frameWidth || dimensions.height !== segmentHeight) {
         throw new Error(
-          `JPEG 출력 크기(${dimensions.width}×${dimensions.height})가 계획(${frameWidth}×${segmentHeight})과 일치하지 않습니다.`,
+          `생성된 ${staticFormat} 헤더에서 이미지 크기를 읽지 못했습니다 ([${top}, ${bottom})).`,
+        );
+      }
+      if (
+        Math.abs(dimensions.width - expectedWidth) > 1 ||
+        Math.abs(dimensions.height - expectedHeight) > 1
+      ) {
+        throw new Error(
+          `${staticFormat} 출력 크기(${dimensions.width}×${dimensions.height})가 계획(${expectedWidth}×${expectedHeight})과 일치하지 않습니다.`,
         );
       }
 
       return bytes;
     };
 
-    return { renderSegment, dispose };
+function getNodeIndexPath(root: FrameNode, targetId: string): number[] | null {
+  function walk(node: SceneNode, path: number[]): number[] | null {
+    if (node.id === targetId) {
+      return path;
+    }
+    if ('children' in node) {
+      for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        if (!child) continue;
+        const found = walk(child, [...path, i]);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return walk(root, []);
+}
+
+function resolveCloneTarget(
+  clone: FrameNode,
+  path: readonly number[],
+): { target: SceneNode; ancestorIds: Set<string> } | null {
+  const ancestorIds = new Set<string>([clone.id]);
+  let curr: SceneNode = clone;
+  for (let i = 0; i < path.length; i += 1) {
+    if (!('children' in curr)) return null;
+    const idx = path[i]!;
+    const next: SceneNode | undefined = curr.children[idx];
+    if (!next) return null;
+    if (i < path.length - 1) {
+      ancestorIds.add(next.id);
+    }
+    curr = next;
+  }
+  return { target: curr, ancestorIds };
+}
+
+function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
+  const children = node.children;
+  if (
+    'layoutMode' in node &&
+    node.layoutMode !== 'NONE' &&
+    'itemReverseZIndex' in node &&
+    node.itemReverseZIndex === true
+  ) {
+    return [...children].reverse();
+  }
+  return children;
+}
+
+    const renderGifLayerPng = async (
+      top: number,
+      bottom: number,
+      gifNodeId: string,
+      mode: 'overlay' | 'background',
+    ): Promise<Uint8Array> => {
+      if (wrapper.removed || clone.removed) {
+        throw new Error('임시 렌더링 노드가 삭제되어 작업을 계속할 수 없습니다.');
+      }
+      const segmentHeight = bottom - top;
+      if (segmentHeight <= 0 || !Number.isInteger(segmentHeight)) {
+        throw new Error(`유효하지 않은 GIF 구간 높이입니다: [${top}, ${bottom})`);
+      }
+
+      const path = getNodeIndexPath(root, gifNodeId);
+      const resolved = path ? resolveCloneTarget(clone, path) : null;
+
+      const restorers: Array<() => void> = [];
+      const saveAndClearContainerPaints = (node: SceneNode): void => {
+        if ('fills' in node && node.fills !== figma.mixed) {
+          const prevFills = node.fills;
+          restorers.push(() => {
+            node.fills = prevFills;
+          });
+          node.fills = [];
+        }
+        if ('strokes' in node) {
+          const prevStrokes = node.strokes;
+          restorers.push(() => {
+            node.strokes = prevStrokes;
+          });
+          node.strokes = [];
+        }
+        if ('effects' in node) {
+          const prevEffects = node.effects;
+          restorers.push(() => {
+            node.effects = prevEffects;
+          });
+          node.effects = [];
+        }
+      };
+
+      const hideNode = (node: SceneNode): void => {
+        if ('visible' in node) {
+          const prevVisible = node.visible;
+          restorers.push(() => {
+            node.visible = prevVisible;
+          });
+          node.visible = false;
+        }
+      };
+
+      const prevWrapperFills = wrapper.fills;
+      restorers.push(() => {
+        wrapper.fills = prevWrapperFills;
+      });
+      wrapper.fills =
+        mode === 'overlay' ? [] : [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+
+      try {
+        if (resolved) {
+          const { target, ancestorIds } = resolved;
+          let seenTarget = false;
+
+          const walkPaintOrder = (node: SceneNode): void => {
+            if (node.id === target.id) {
+              hideNode(node);
+              seenTarget = true;
+              return;
+            }
+            if (ancestorIds.has(node.id)) {
+              if (mode === 'overlay') {
+                saveAndClearContainerPaints(node);
+              }
+              if ('children' in node) {
+                for (const child of getChildrenInPaintOrder(node)) {
+                  walkPaintOrder(child);
+                }
+              }
+              return;
+            }
+            if (mode === 'overlay' && !seenTarget) {
+              hideNode(node);
+              return;
+            }
+            if (mode === 'background' && seenTarget) {
+              hideNode(node);
+            }
+          };
+
+          walkPaintOrder(clone);
+        }
+
+        wrapper.resizeWithoutConstraints(frameWidth, segmentHeight);
+        clone.x = 0;
+        clone.y = -top;
+
+        return await wrapper.exportAsync({
+          format: 'PNG',
+          constraint: { type: 'SCALE', value: scale },
+          contentsOnly: true,
+          colorProfile: 'SRGB',
+        });
+      } finally {
+        for (let i = restorers.length - 1; i >= 0; i -= 1) {
+          restorers[i]!();
+        }
+      }
+    };
+
+    const renderGifOverlay = (top: number, bottom: number, gifNodeId: string) =>
+      renderGifLayerPng(top, bottom, gifNodeId, 'overlay');
+
+    const renderGifBackground = (top: number, bottom: number, gifNodeId: string) =>
+      renderGifLayerPng(top, bottom, gifNodeId, 'background');
+
+    return { renderSegment, renderGifOverlay, renderGifBackground, dispose };
   } catch (err) {
     dispose();
     throw err;

@@ -214,7 +214,7 @@ describe('buildExportPlan', () => {
     expect(narrowPlan.errors.some((e) => e.code === 'gif-not-full-width')).toBe(true);
   });
 
-  it('blocks TILE mode, childless/children FRAME rules, masks, occlusion, and fill stacking', () => {
+  it('blocks TILE mode, childless/children FRAME rules, masks, and fill stacking; allows occluded GIF with overlay warning', () => {
     const plan = buildExportPlan({
       frameName: 'blockers',
       frameWidth: 860,
@@ -235,12 +235,34 @@ describe('buildExportPlan', () => {
     });
 
     expect(plan.canExport).toBe(false);
-    const codes = new Set(plan.errors.map((e) => e.code));
-    expect(codes.has('gif-unsupported-scale-mode')).toBe(true);
-    expect(codes.has('gif-mask')).toBe(true);
-    expect(codes.has('gif-fill-above')).toBe(true);
-    expect(codes.has('gif-unsupported-node-type')).toBe(true);
-    expect(codes.has('gif-occluded-by-foreground')).toBe(true);
+    const errCodes = new Set(plan.errors.map((e) => e.code));
+    expect(errCodes.has('gif-unsupported-scale-mode')).toBe(true);
+    expect(errCodes.has('gif-mask')).toBe(true);
+    expect(errCodes.has('gif-fill-above')).toBe(true);
+    expect(errCodes.has('gif-unsupported-node-type')).toBe(true);
+    expect(plan.warnings.some((w) => w.code === 'gif-occluded-by-foreground')).toBe(true);
+  });
+
+  it('allows occluded GIF and marks hasOverlay=true for automatic compositing', () => {
+    const plan = buildExportPlan({
+      frameName: 'occluded-ok',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          localTop: 500,
+          localBottom: 980,
+          occludingLayerNames: ['print', 'Vector'],
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+    expect(plan.warnings.some((w) => w.code === 'gif-occluded-by-foreground')).toBe(true);
+    const gifItem = plan.items.find((i) => i.kind === 'gif');
+    expect(gifItem && gifItem.kind === 'gif' ? gifItem.hasOverlay : false).toBe(true);
   });
 
   it('allows childless FRAME with cornerRadius=0 and [SOLID, IMAGE] fill order', () => {
@@ -266,7 +288,7 @@ describe('buildExportPlan', () => {
     expect(plan.canExport).toBe(true);
   });
 
-  it('blocks transparent GIF and read failures with manual match hint', () => {
+  it('allows transparent GIF with warning and blocks read failures with manual match hint', () => {
     const transparentGif = okGif(860, 480);
     if (transparentGif.ok) {
       transparentGif.transparencyIssue = 'disposal2-background-exposure';
@@ -277,11 +299,13 @@ describe('buildExportPlan', () => {
       frameWidth: 860,
       frameHeight: 2000,
       isRootAxisAligned: true,
-      gifCandidates: [makeCandidate({ gifInspection: transparentGif })],
+      gifCandidates: [makeCandidate({ gifInspection: transparentGif, localTop: 500, localBottom: 980 })],
       maxStaticHeight: null,
     });
-    expect(p1.canExport).toBe(false);
-    expect(p1.errors.some((e) => e.code === 'gif-transparent')).toBe(true);
+    expect(p1.canExport).toBe(true);
+    expect(p1.warnings.some((w) => w.code === 'gif-transparent')).toBe(true);
+    const gifItem = p1.items.find((i) => i.kind === 'gif');
+    expect(gifItem && gifItem.kind === 'gif' ? gifItem.hasTransparency : false).toBe(true);
 
     const p2 = buildExportPlan({
       frameName: 'read-fail',
@@ -355,5 +379,80 @@ describe('buildExportPlan', () => {
     expect(plan100.items.length).toBe(100);
     expect(plan100.items[0]?.filename).toBe('export-001.jpg');
     expect(plan100.items[99]?.filename).toBe('export-100.jpg');
+  });
+
+  it('supports scale, PNG staticFormat, and disabling GIF splitting', () => {
+    const plan2xPng = buildExportPlan({
+      frameName: 'DB_01',
+      frameWidth: 860,
+      frameHeight: 3000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ localTop: 1000, localBottom: 1480 })],
+      maxStaticHeight: null,
+      scale: 2,
+      staticFormat: 'PNG',
+      splitGifs: true,
+    });
+
+    expect(plan2xPng.canExport).toBe(true);
+    expect(plan2xPng.outputWidth).toBe(1720);
+    expect(plan2xPng.staticFormat).toBe('PNG');
+    expect(plan2xPng.items.map((i) => i.filename)).toEqual([
+      'export-01.png',
+      'export-02.gif',
+      'export-03.png',
+    ]);
+    // 860px GIF into 1720px output triggers resize notice
+    expect(plan2xPng.warnings.some((w) => w.code === 'gif-size-mismatch')).toBe(true);
+
+    const noSplitPlan = buildExportPlan({
+      frameName: 'DB_01',
+      frameWidth: 860,
+      frameHeight: 3000,
+      isRootAxisAligned: true,
+      gifCandidates: [makeCandidate({ localTop: 1000, localBottom: 1480 })],
+      maxStaticHeight: null,
+      scale: 1,
+      staticFormat: 'JPG',
+      splitGifs: false,
+    });
+
+    expect(noSplitPlan.canExport).toBe(true);
+    expect(noSplitPlan.items.map((i) => i.filename)).toEqual(['export-01.jpg']);
+  });
+
+  it('rounds fractional root frame dimensions with a warning instead of blocking', () => {
+    const plan = buildExportPlan({
+      frameName: 'fractional-root',
+      frameWidth: 860,
+      frameHeight: 88588.234375,
+      isRootAxisAligned: true,
+      gifCandidates: [],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
+    expect(plan.frameHeight).toBe(88588);
+    expect(plan.warnings.some((w) => w.code === 'root-fractional-dimensions-rounded')).toBe(true);
+  });
+
+  it('allows sub-pixel horizontal offsets within 0.5px of full width', () => {
+    const plan = buildExportPlan({
+      frameName: 'subpixel-x',
+      frameWidth: 860,
+      frameHeight: 2000,
+      isRootAxisAligned: true,
+      gifCandidates: [
+        makeCandidate({
+          localLeft: -0.02,
+          localRight: 860.03,
+          localTop: 500,
+          localBottom: 980,
+        }),
+      ],
+      maxStaticHeight: null,
+    });
+
+    expect(plan.canExport).toBe(true);
   });
 });

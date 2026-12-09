@@ -223,7 +223,16 @@ async function analyzeSelection(): Promise<void> {
 async function runSequentialExport(
   msg: Extract<UiToMainMessage, { type: 'start-export' }>,
 ): Promise<void> {
-  const { jobId, frameId, expectedSnapshotHash, frameWidth, frameHeight, items } = msg;
+  const {
+    jobId,
+    frameId,
+    expectedSnapshotHash,
+    frameWidth,
+    frameHeight,
+    scale,
+    staticFormat,
+    items,
+  } = msg;
 
   if (isExporting) {
     postToUi({
@@ -268,8 +277,11 @@ async function runSequentialExport(
       return;
     }
 
-    const hasJpegItems = items.some((item: ExportJobRequestItem) => item.kind === 'jpeg');
-    if (hasJpegItems) {
+    const needsRenderSession = items.some(
+      (item: ExportJobRequestItem) =>
+        item.kind === 'jpeg' || (item.kind === 'gif' && (item.hasOverlay || item.hasTransparency)),
+    );
+    if (needsRenderSession) {
       postToUi({
         type: 'export-progress',
         jobId,
@@ -278,7 +290,14 @@ async function runSequentialExport(
         filename: items[0]?.filename ?? '',
         stage: 'preparing',
       });
-      session = await createJpegRenderSession(targetNode, jobId, frameWidth, frameHeight);
+      session = await createJpegRenderSession(
+        targetNode,
+        jobId,
+        frameWidth,
+        frameHeight,
+        scale,
+        staticFormat,
+      );
     }
 
     for (let i = 0; i < items.length; i += 1) {
@@ -293,44 +312,58 @@ async function runSequentialExport(
       }
 
       if (item.kind === 'gif') {
-        if (item.sourceKind === 'manual') {
-          // UI already holds the validated manual GIF file bytes.
+        let bytes: Uint8Array = new Uint8Array(0);
+        if (item.sourceKind === 'auto') {
+          postToUi({
+            type: 'export-progress',
+            jobId,
+            currentIndex: i + 1,
+            total: items.length,
+            filename: item.filename,
+            stage: 'reading-gif',
+          });
+
+          const image = figma.getImageByHash(item.imageHash);
+          if (!image) {
+            postToUi({
+              type: 'export-failed',
+              jobId,
+              filename: item.filename,
+              message: `“${item.nodeName}”의 GIF 이미지를 읽을 수 없습니다(getImageByHash null). 원본 파일을 직접 지정하세요.`,
+            });
+            return;
+          }
+
+          bytes = await image.getBytesAsync();
+          if (isJobCancelled(jobId)) {
+            postToUi({ type: 'export-cancelled', jobId });
+            return;
+          }
+
+          if (!isGifSignature(bytes)) {
+            postToUi({
+              type: 'export-failed',
+              jobId,
+              filename: item.filename,
+              message: `“${item.nodeName}”에서 추출한 바이트가 GIF 시그니처가 아닙니다. 원본 파일을 직접 지정하세요.`,
+            });
+            return;
+          }
+        } else if (!item.hasOverlay && !item.hasTransparency) {
+          // UI already holds the validated manual GIF bytes and no Figma layer compositing is needed.
           continue;
         }
 
-        postToUi({
-          type: 'export-progress',
-          jobId,
-          currentIndex: i + 1,
-          total: items.length,
-          filename: item.filename,
-          stage: 'reading-gif',
-        });
-
-        const image = figma.getImageByHash(item.imageHash);
-        if (!image) {
-          postToUi({
-            type: 'export-failed',
-            jobId,
-            filename: item.filename,
-            message: `“${item.nodeName}”의 GIF 이미지를 읽을 수 없습니다(getImageByHash null). 원본 파일을 직접 지정하세요.`,
-          });
-          return;
+        let overlayPng: Uint8Array | undefined;
+        let backgroundPng: Uint8Array | undefined;
+        if (session && item.hasOverlay) {
+          overlayPng = await session.renderGifOverlay(item.top, item.bottom, item.nodeId);
         }
-
-        const bytes = await image.getBytesAsync();
+        if (session && item.hasTransparency) {
+          backgroundPng = await session.renderGifBackground(item.top, item.bottom, item.nodeId);
+        }
         if (isJobCancelled(jobId)) {
           postToUi({ type: 'export-cancelled', jobId });
-          return;
-        }
-
-        if (!isGifSignature(bytes)) {
-          postToUi({
-            type: 'export-failed',
-            jobId,
-            filename: item.filename,
-            message: `“${item.nodeName}”에서 추출한 바이트가 GIF 시그니처가 아닙니다. 원본 파일을 직접 지정하세요.`,
-          });
           return;
         }
 
@@ -341,8 +374,10 @@ async function runSequentialExport(
           filename: item.filename,
           kind: 'gif',
           width: frameWidth,
-          height: 0,
+          height: item.bottom - item.top,
           bytes,
+          ...(overlayPng ? { overlayPng } : {}),
+          ...(backgroundPng ? { backgroundPng } : {}),
         });
         await waitForItemAck(jobId, item.index);
       } else {
@@ -409,8 +444,8 @@ async function runSequentialExport(
 cleanedOrphanCount = cleanupOrphanTempNodes(figma.currentPage);
 
 figma.showUI(__html__, {
-  width: 440,
-  height: 680,
+  width: 300,
+  height: 220,
   themeColors: true,
 });
 
@@ -447,6 +482,12 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
         if (target && !target.removed && 'absoluteBoundingBox' in target) {
           figma.viewport.scrollAndZoomIntoView([target as SceneNode]);
         }
+        break;
+      }
+      case 'resize-ui': {
+        const w = Math.max(260, Math.min(480, Math.round(msg.width)));
+        const h = Math.max(150, Math.min(680, Math.round(msg.height)));
+        figma.ui.resize(w, h);
         break;
       }
       case 'create-t01-fixtures': {

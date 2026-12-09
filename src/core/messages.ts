@@ -1,5 +1,5 @@
 import type { GifInspectionResult } from './gif';
-import type { GifSourceKind } from './planner';
+import type { GifSourceKind, StaticExportFormat } from './planner';
 
 export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
 
@@ -74,8 +74,13 @@ export type ExportJobRequestItem =
       filename: string;
       sourceKey: string;
       imageHash: string;
+      nodeId: string;
       nodeName: string;
       sourceKind: GifSourceKind;
+      top: number;
+      bottom: number;
+      hasOverlay: boolean;
+      hasTransparency: boolean;
     };
 
 export type UiToMainMessage =
@@ -84,6 +89,7 @@ export type UiToMainMessage =
   | { type: 'create-t01-fixtures' }
   | { type: 'request-image-bytes'; imageHash: string; nodeName: string }
   | { type: 'focus-node'; nodeId: string }
+  | { type: 'resize-ui'; width: number; height: number }
   | {
       type: 'start-export';
       jobId: string;
@@ -92,6 +98,8 @@ export type UiToMainMessage =
       expectedSnapshotHash: string;
       frameWidth: number;
       frameHeight: number;
+      scale: number;
+      staticFormat: StaticExportFormat;
       items: ExportJobRequestItem[];
     }
   | { type: 'export-item-ack'; jobId: string; index: number }
@@ -130,6 +138,8 @@ export type MainToUiMessage =
       width: number;
       height: number;
       bytes: Uint8Array;
+      overlayPng?: Uint8Array;
+      backgroundPng?: Uint8Array;
     }
   | { type: 'export-complete'; jobId: string }
   | { type: 'export-cancelled'; jobId: string }

@@ -1,6 +1,6 @@
 {
-  "name": "상세페이지 순차 내보내기 (Dev)",
-  "id": "figma-detail-page-exporter-dev",
+  "name": "상세페이지 GIF 분할 Export+",
+  "id": "1711599004165970494",
   "api": "1.0.0",
   "main": "dist/main.js",
   "ui": "dist/ui.html",
