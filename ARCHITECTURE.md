@@ -4,7 +4,7 @@
 
 ## 1. 실행 구조
 
-TypeScript를 사용한다. 빌드 결과는 `manifest.json`, Figma API를 호출하는 `main.js`, 브라우저 코드를 인라인한 `ui.html`로 구성한다. 매니페스트는 `editorType: ["figma"]`, `documentAccess: "dynamic-page"`, `networkAccess.allowedDomains`에는 버그 제보 수신 Worker(`worker/`)만 허용한다. 사용자가 버그 제보를 누를 때만 이름을 가린 메타데이터를 전송하며, 이미지와 출력 파일은 전송하지 않는다. Figma는 이미지 바이트 요청 시 자체 문서의 이미지를 로드할 수 있다. [플러그인 매니페스트](https://developers.figma.com/docs/plugins/manifest/) · [플러그인 실행 모델](https://developers.figma.com/docs/plugins/how-plugins-run/) · [Image API](https://developers.figma.com/docs/plugins/api/Image/)
+TypeScript를 사용한다. 빌드 결과는 `manifest.json`, Figma API를 호출하는 `main.js`, 브라우저 코드를 인라인한 `ui.html`로 구성한다. 매니페스트는 `editorType: ["figma"]`, `documentAccess: "dynamic-page"`, `networkAccess.allowedDomains: ["none"]`으로 설정한다. 버그 제보는 이름을 가리고 이미지를 뺀 JSON 파일로 저장하며 전송하지 않는다. Figma는 이미지 바이트 요청 시 자체 문서의 이미지를 로드할 수 있다. [플러그인 매니페스트](https://developers.figma.com/docs/plugins/manifest/) · [플러그인 실행 모델](https://developers.figma.com/docs/plugins/how-plugins-run/) · [Image API](https://developers.figma.com/docs/plugins/api/Image/)
 
 | 모듈 | 담당 |
 | --- | --- |

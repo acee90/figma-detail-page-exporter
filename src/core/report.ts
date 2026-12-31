@@ -1,12 +1,8 @@
-import { explainCuts, explainUnsplitMedia, limitLines, type ExportedFile } from './explain';
+import { explainCuts, explainUnsplitMedia, type ExportedFile } from './explain';
 import type { SelectionReport } from './messages';
 import type { ExportPlan } from './planner';
 
 export const PLUGIN_VERSION = '0.1.1';
-/** 제보 수신 Worker(worker/). 주소를 바꾸면 manifest.json의 networkAccess도 함께 바꾼다. */
-export const REPORT_ENDPOINT = 'https://reports.jeommechu.dev/report';
-/** GitHub 이슈 본문 상한(65,536자)보다 여유 있게 잡는다. */
-export const MAX_REPORT_CHARS = 60_000;
 
 export interface BugReportFailure {
   time: string;
@@ -33,7 +29,7 @@ const SINGLE_NAME_KEYS = new Set(['frameName', 'nodeName', 'fileName', 'manualFi
 const NAME_LIST_KEYS = new Set(['occludingLayerNames', 'mixedFillNodeNames', 'unsupportedImageStrokeNodes']);
 
 /**
- * 프레임·레이어·파일 이름을 <name-N>으로 바꾼다. 리포트는 외부로 전송된다.
+ * 프레임·레이어·파일 이름을 <name-N>으로 바꾼다. 리포트는 사용자가 다른 사람에게 보내는 파일이다.
  */
 export function redactNames<T>(value: T): T {
   const aliases = new Map<string, string>();
@@ -96,70 +92,23 @@ function compactReplacer(key: string, value: unknown): unknown {
 }
 
 /**
- * 전송·복사용 마크다운 리포트. 길면 덜 중요한 항목부터 줄인다.
+ * 사용자가 저장해 직접 보내는 JSON 리포트. 사람이 먼저 볼 요약을 앞에 둔다.
  */
 export function buildBugReport(data: BugReportData): string {
   const safe = redactNames(data);
   const cutPlan = safe.lastExport?.plan ?? safe.plan;
-  const cuts = cutPlan ? limitLines(explainCuts(cutPlan, safe.lastExport?.files ?? [])) : [];
-  const unsplit = safe.selection
-    ? limitLines(explainUnsplitMedia(safe.selection, cutPlan, safe.options.splitGifs))
-    : [];
-  const errorCodes = [...new Set(safe.plan?.errors.map((e) => e.code) ?? [])];
-  const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim() || '-';
-  const block = (lines: readonly string[]): string[] => ['```', ...(lines.length ? lines : ['-']), '```'];
-
-  const render = (limit: number): string => {
-    const { selection, plan, lastExport } = safe;
-    const trimPlan = (p: ExportPlan): ExportPlan => ({
-      ...p,
-      items: p.items.slice(0, limit),
-      errors: p.errors.slice(0, limit),
-      warnings: p.warnings.slice(0, limit),
-    });
-    const payload = {
-      environment: safe.environment,
-      options: safe.options,
-      failure: safe.failure,
-      selection: selection && {
-        ...selection,
-        fills: selection.fills.slice(0, limit),
-        layers: selection.layers.slice(0, limit),
-      },
-      plan: plan && trimPlan(plan),
-      lastExport: lastExport && {
-        plan: trimPlan(lastExport.plan),
-        files: lastExport.files.slice(0, limit),
-      },
-      manualMatches: safe.manualMatches.slice(0, limit),
-      logs: safe.logs.slice(-limit),
-    };
-    return [
-      '### Export+ 버그 리포트',
-      `- 설명: ${oneLine(safe.note)}`,
-      `- 오류: ${oneLine(safe.failure?.message ?? '')}`,
-      `- 차단 코드: ${errorCodes.join(', ') || '-'}`,
-      `- 플러그인: ${PLUGIN_VERSION}`,
-      '',
-      `#### 자른 위치와 이유 (${safe.lastExport ? '마지막 내보내기' : '현재 계획'})`,
-      ...block(cuts),
-      '#### 따로 자르지 않은 이미지·영상',
-      ...block(unsplit),
-      '',
-      '<details><summary>메타데이터</summary>',
-      '',
-      '```json',
-      JSON.stringify(payload, compactReplacer),
-      '```',
-      '',
-      '</details>',
-    ].join('\n');
+  const { note, ...details } = safe;
+  const report = {
+    note: note.trim(),
+    pluginVersion: PLUGIN_VERSION,
+    error: safe.failure?.message ?? null,
+    blockedBy: [...new Set(safe.plan?.errors.map((e) => e.code) ?? [])],
+    cutsFrom: safe.lastExport ? 'lastExport' : 'currentPlan',
+    cuts: cutPlan ? explainCuts(cutPlan, safe.lastExport?.files ?? []) : [],
+    unsplitMedia: safe.selection
+      ? explainUnsplitMedia(safe.selection, cutPlan, safe.options.splitGifs)
+      : [],
+    ...details,
   };
-
-  let text = '';
-  for (const limit of [Infinity, 100, 30, 10, 3]) {
-    text = render(limit);
-    if (text.length <= MAX_REPORT_CHARS) return text;
-  }
-  return `${text.slice(0, MAX_REPORT_CHARS)}\n…(잘림)`;
+  return JSON.stringify(report, compactReplacer, 2);
 }

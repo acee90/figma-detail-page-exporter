@@ -9,7 +9,6 @@ import {
   buildBugReport,
   inspectGifBytes,
   PLUGIN_VERSION,
-  REPORT_ENDPOINT,
   readImageDimensions,
   type BugReportData,
   type BugReportFailure,
@@ -78,7 +77,8 @@ const exportStatus = document.getElementById('export-status') as HTMLDivElement;
 const issuesBox = document.getElementById('issues-box') as HTMLElement;
 const issuesList = document.getElementById('issues-list') as HTMLUListElement;
 const reportBar = document.getElementById('report-bar') as HTMLDivElement;
-const bugReportBtn = document.getElementById('bug-report-btn') as HTMLButtonElement;
+const saveReportBtn = document.getElementById('save-report-btn') as HTMLButtonElement;
+const reportStatus = document.getElementById('report-status') as HTMLParagraphElement;
 const reportNote = document.getElementById('report-note') as HTMLInputElement;
 
 const previewSection = document.getElementById('preview-section') as HTMLElement;
@@ -302,47 +302,19 @@ function buildReportText(): string {
   });
 }
 
-async function submitBugReport(button: HTMLButtonElement): Promise<void> {
-  const report = buildReportText();
-  button.disabled = true;
-  try {
-    const id = await sendReport(report);
-    flashButton(button, `접수됨 #${id}`);
-    reportNote.value = '';
-  } catch (err) {
-    recordDebugLog('report-send-failed', String(err));
-    const copied = await copyTextToClipboard(report);
-    flashButton(button, copied ? '전송 실패 · 복사됨' : '전송 실패');
-  } finally {
-    button.disabled = false;
-  }
-}
+function saveBugReport(): void {
+  const url = URL.createObjectURL(new Blob([buildReportText()], { type: 'application/json' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  // 파일을 다른 사람에게 보내므로 프레임 이름을 파일명에 넣지 않는다.
+  anchor.download = `export-plus-report-${new Date().toISOString().slice(0, 19).replace(/\D/g, '')}.json`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 
-async function sendReport(report: string): Promise<number> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
-  try {
-    // text/plain이면 CORS 사전 요청이 생기지 않는다.
-    const response = await fetch(REPORT_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-      body: report,
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return ((await response.json()) as { id: number }).id;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function flashButton(button: HTMLButtonElement, text: string): void {
-  const label = button.dataset['label'] ?? button.textContent ?? '';
-  button.dataset['label'] = label;
-  button.textContent = text;
-  setTimeout(() => {
-    button.textContent = label;
-  }, 2500);
+  reportStatus.textContent = '플러그인 페이지의 지원 연락처로 보내 주세요.';
+  requestAutoResize();
 }
 
 function showDebugNotice(tone: 'ok' | 'warn' | 'err', text: string): void {
@@ -1224,7 +1196,7 @@ resetExportBtn.addEventListener('click', () => {
   renderAll();
 });
 
-bugReportBtn.addEventListener('click', () => void submitBugReport(bugReportBtn));
+saveReportBtn.addEventListener('click', saveBugReport);
 
 window.addEventListener('error', (event) => {
   // ResizeObserver 루프 경고는 동작에 영향이 없다.

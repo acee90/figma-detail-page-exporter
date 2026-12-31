@@ -513,16 +513,41 @@ body {
 .report-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
-.report-row .btn-mini {
+.tooltip-anchor {
+  position: relative;
   flex-shrink: 0;
 }
 
+.tooltip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 10;
+  width: 220px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #1e1e1e;
+  color: #ffffff;
+  text-align: left;
+  word-break: keep-all;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease-out;
+}
+
+.tooltip-anchor:hover .tooltip,
+.tooltip-anchor:focus-within:has(:focus-visible) .tooltip {
+  visibility: visible;
+  opacity: 1;
+}
+
 .report-note {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -543,9 +568,13 @@ body {
   border: 1px solid var(--border);
 }
 
-.report-bar-label {
-  font-size: 10px;
+.report-status {
+  margin: 0;
   color: var(--text-secondary);
+}
+
+.report-status:empty {
+  display: none;
 }
 
 .clipped-section {
