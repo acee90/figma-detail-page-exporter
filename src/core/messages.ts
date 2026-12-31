@@ -1,5 +1,5 @@
 import type { GifInspectionResult } from './gif';
-import type { GifSourceKind, StaticExportFormat } from './planner';
+import type { FillCropTransform, GifSourceKind, LocalBox, StaticExportFormat } from './planner';
 
 export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
 
@@ -25,7 +25,8 @@ export interface AnalyzedImageFill {
   hasVisibleEffects: boolean;
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
-  isClippedByAncestor: boolean;
+  visibleBox: LocalBox | null;
+  cropTransform: FillCropTransform | null;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   hasImageRotationOrFilters: boolean;

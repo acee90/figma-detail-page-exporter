@@ -4,20 +4,15 @@ import {
   isGifSignature,
   type AnalyzedImageFill,
   type DetectedImageFormat,
+  type FillCropTransform,
   type GifInspectionResult,
+  type LocalBox,
 } from '../core';
-import { isTempExportNode } from './renderer';
+import { isTempExportNode, type ExportRootNode } from './renderer';
 
 const IMAGE_READ_CONCURRENCY = 4;
 
 type Matrix2x3 = readonly [readonly [number, number, number], readonly [number, number, number]];
-
-interface LocalBox {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-}
 
 interface PaintOrderEntry {
   node: SceneNode;
@@ -47,7 +42,8 @@ interface CollectedFillCandidate {
   hasVisibleEffects: boolean;
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
-  isClippedByAncestor: boolean;
+  visibleBox: LocalBox | null;
+  cropTransform: FillCropTransform | null;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   hasImageRotationOrFilters: boolean;
@@ -197,13 +193,29 @@ function boxesStrictlyOverlap(a: LocalBox, b: LocalBox): boolean {
   );
 }
 
-function boxContains(outer: LocalBox, inner: LocalBox): boolean {
-  return (
-    outer.left <= inner.left + COORD_EPSILON &&
-    outer.top <= inner.top + COORD_EPSILON &&
-    outer.right >= inner.right - COORD_EPSILON &&
-    outer.bottom >= inner.bottom - COORD_EPSILON
-  );
+function clipBox(box: LocalBox, clipBoxes: readonly LocalBox[]): LocalBox | null {
+  let visible: LocalBox | null = box;
+  for (const clip of clipBoxes) {
+    visible = intersectBoxes(visible, clip);
+    if (!visible) {
+      return null;
+    }
+  }
+  return visible;
+}
+
+function getCropTransform(paint: ImagePaint): FillCropTransform | null {
+  const t = paint.scaleMode === 'CROP' ? paint.imageTransform : undefined;
+  if (
+    !t ||
+    Math.abs(t[0][1]) > COORD_EPSILON ||
+    Math.abs(t[1][0]) > COORD_EPSILON ||
+    t[0][0] <= 0 ||
+    t[1][1] <= 0
+  ) {
+    return null;
+  }
+  return { scaleX: t[0][0], scaleY: t[1][1], offsetX: t[0][2], offsetY: t[1][2] };
 }
 
 export function detectImageFormat(bytes: Uint8Array): DetectedImageFormat {
@@ -397,17 +409,10 @@ function computeClippedRenderBox(
   if (!('absoluteRenderBounds' in node) || !node.absoluteRenderBounds) {
     return null;
   }
-  let box: LocalBox | null = rectToLocalBox(rootInverse, node.absoluteRenderBounds);
-  for (const clip of clipBoxes) {
-    box = intersectBoxes(box, clip);
-    if (!box) {
-      return null;
-    }
-  }
-  return box;
+  return clipBox(rectToLocalBox(rootInverse, node.absoluteRenderBounds), clipBoxes);
 }
 
-export async function analyzeFrameScene(root: FrameNode): Promise<FrameSceneAnalysis> {
+export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameSceneAnalysis> {
   const isRootAxisAligned = isAxisAlignedPositiveScale(root.absoluteTransform);
   const rootInverse = invertTransform(root.absoluteTransform);
 
@@ -496,7 +501,7 @@ export async function analyzeFrameScene(root: FrameNode): Promise<FrameSceneAnal
             internalAncestors.some(
               (a) => ('isMask' in a && a.isMask === true) || hasPrecedingVisibleMaskSibling(a),
             );
-          const isClippedByAncestor = clipBoxes.some((clip) => !boxContains(clip, localBox));
+          const visibleBox = clipBox(localBox, clipBoxes);
           const hasUnsupportedImageStroke =
             'strokes' in node &&
             Array.isArray(node.strokes) &&
@@ -532,7 +537,8 @@ export async function analyzeFrameScene(root: FrameNode): Promise<FrameSceneAnal
               hasVisibleEffects,
               hasUnsupportedBlendOrOpacity,
               hasMaskIssue,
-              isClippedByAncestor,
+              visibleBox,
+              cropTransform: getCropTransform(paint),
               hasMultipleImageFills,
               hasVisibleFillAboveGif,
               hasImageRotationOrFilters: hasImageRotationOrFilterValues(paint),
@@ -627,7 +633,7 @@ export async function analyzeFrameScene(root: FrameNode): Promise<FrameSceneAnal
       if (entry.node.id === c.nodeId || entry.ancestorIds.has(c.nodeId)) {
         continue;
       }
-      if (boxesStrictlyOverlap(c.localBox, entry.clippedRenderBox)) {
+      if (c.visibleBox && boxesStrictlyOverlap(c.visibleBox, entry.clippedRenderBox)) {
         if (!seenOccluding.has(entry.node.name)) {
           seenOccluding.add(entry.node.name);
           occludingNames.push(entry.node.name);
@@ -657,7 +663,8 @@ export async function analyzeFrameScene(root: FrameNode): Promise<FrameSceneAnal
       hasVisibleEffects: c.hasVisibleEffects,
       hasUnsupportedBlendOrOpacity: c.hasUnsupportedBlendOrOpacity,
       hasMaskIssue: c.hasMaskIssue,
-      isClippedByAncestor: c.isClippedByAncestor,
+      visibleBox: c.visibleBox,
+      cropTransform: c.cropTransform,
       hasMultipleImageFills: c.hasMultipleImageFills,
       hasVisibleFillAboveGif: c.hasVisibleFillAboveGif,
       hasImageRotationOrFilters: c.hasImageRotationOrFilters,
@@ -694,7 +701,7 @@ function hashNumberStep(h: number, n: number): number {
 /**
  * Computes a deterministic snapshot hash of the target frame tree and its resolved variable modes.
  */
-export function computeFrameSnapshotHash(root: FrameNode): string {
+export function computeFrameSnapshotHash(root: ExportRootNode): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
 
@@ -731,6 +738,9 @@ export function computeFrameSnapshotHash(root: FrameNode): string {
         mix(p.imageHash ?? 'null');
         mix(p.scaleMode);
         mixNum(p.rotation ?? 0);
+        for (const v of (p.imageTransform ?? []).flat()) {
+          mixNum(v);
+        }
       }
     }
   }

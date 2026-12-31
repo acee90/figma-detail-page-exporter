@@ -11,6 +11,7 @@ import {
   cleanupActiveTempNodesSync,
   cleanupOrphanTempNodes,
   createJpegRenderSession,
+  isExportRootNode,
   isTempExportNode,
   type JpegRenderSession,
 } from './renderer';
@@ -160,7 +161,7 @@ async function analyzeSelection(): Promise<void> {
   }
 
   const node = selection[0];
-  if (!node || node.type !== 'FRAME') {
+  if (!node || !isExportRootNode(node)) {
     analyzedFrameId = null;
     notifiedStaleForCurrentAnalysis = false;
     detachPageListener();
@@ -169,7 +170,9 @@ async function analyzeSelection(): Promise<void> {
       report: makeNonOkReport(
         analysisId,
         'not-frame',
-        '상세페이지 프레임을 하나 선택하세요.',
+        node?.type === 'GROUP' || node?.type === 'SECTION'
+          ? `${node.type === 'GROUP' ? '그룹' : '섹션'}은 바로 내보낼 수 없습니다. 안에 있는 프레임을 선택하거나 프레임으로 감싸 주세요.`
+          : '프레임, 오토 레이아웃, 컴포넌트 또는 인스턴스를 하나 선택하세요.',
         node?.type ?? null,
       ),
     });
@@ -249,7 +252,7 @@ async function runSequentialExport(
 
   try {
     const targetNode = await figma.getNodeByIdAsync(frameId);
-    if (!targetNode || targetNode.removed || targetNode.type !== 'FRAME') {
+    if (!targetNode || targetNode.removed || !isExportRootNode(targetNode)) {
       postToUi({
         type: 'export-failed',
         jobId,

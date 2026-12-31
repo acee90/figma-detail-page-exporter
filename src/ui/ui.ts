@@ -6,6 +6,7 @@ import {
   getVerifiedMaxJpegHeight,
   inspectGifBytes,
   MAX_ZIP_TOTAL_BYTES,
+  padRgbaRows,
   resizeGifBytesAsync,
   resizeRgbaBilinear,
   sanitizeZipFilename,
@@ -15,7 +16,10 @@ import {
   type ExportPlanItem,
   type FrameResizerFn,
   type GifInspectionResult,
+  type ClippedGif,
+  type GifClipMode,
   type GifPlacementInput,
+  type ResizeGifOptions,
   type MainToUiMessage,
   type SelectionReport,
   type StaticExportFormat,
@@ -80,6 +84,8 @@ const previewContent = document.getElementById('preview-content') as HTMLDivElem
 const planEmpty = document.getElementById('plan-empty') as HTMLDivElement;
 const planList = document.getElementById('plan-list') as HTMLUListElement;
 
+const clippedSection = document.getElementById('clipped-section') as HTMLElement;
+const clippedList = document.getElementById('clipped-list') as HTMLUListElement;
 const manualGifFileInput = document.getElementById('manual-gif-file-input') as HTMLInputElement;
 
 interface ManualGifMatch {
@@ -120,6 +126,7 @@ let warningsOpen = false;
 let lastRequestedHeight = 0;
 
 const manualMatches = new Map<string, ManualGifMatch>();
+const gifClipModes = new Map<string, GifClipMode>();
 const debugLogs: DebugLogEntry[] = [];
 
 function recordDebugLog(event: string, detail?: unknown): void {
@@ -361,6 +368,7 @@ function triggerReadyZipDownload(): void {
 function pruneInvalidManualMatches(report: SelectionReport): void {
   if (report.status !== 'ok') {
     manualMatches.clear();
+    gifClipModes.clear();
     return;
   }
   const byKey = new Map(report.fills.map((f) => [f.sourceKey, f]));
@@ -370,6 +378,19 @@ function pruneInvalidManualMatches(report: SelectionReport): void {
       manualMatches.delete(key);
     }
   }
+}
+
+function croppedGifHeight(gifFrameHeight: number, scale: number): number {
+  return Math.max(1, Math.round(gifFrameHeight * scale));
+}
+
+function getGifCropOptions(
+  item: ExportPlan['items'][number] | undefined,
+  scale: number,
+): Pick<ResizeGifOptions, 'sourceCrop' | 'targetHeight'> {
+  return item?.kind === 'gif' && item.sourceCrop
+    ? { sourceCrop: item.sourceCrop, targetHeight: croppedGifHeight(item.gifFrameHeight, scale) }
+    : {};
 }
 
 function computePlanForCurrentReport(): ExportPlan | null {
@@ -417,7 +438,9 @@ function computePlanForCurrentReport(): ExportPlan | null {
       hasVisibleEffects: fill.hasVisibleEffects,
       hasUnsupportedBlendOrOpacity: fill.hasUnsupportedBlendOrOpacity,
       hasMaskIssue: fill.hasMaskIssue,
-      isClippedByAncestor: fill.isClippedByAncestor,
+      visibleBox: fill.visibleBox,
+      cropTransform: fill.cropTransform,
+      clipMode: gifClipModes.get(fill.sourceKey) ?? 'visible',
       hasMultipleImageFills: fill.hasMultipleImageFills,
       hasVisibleFillAboveGif: fill.hasVisibleFillAboveGif,
       scaleMode: fill.scaleMode,
@@ -474,9 +497,11 @@ function renderPlanRow(item: ExportPlanItem, plan: ExportPlan): HTMLLIElement {
   meta.className = 'plan-meta';
 
   if (item.kind === 'gif') {
-    const resized = computeResizedGifDimensions(item.gifWidth, item.gifHeight, plan.outputWidth);
+    const resized = item.sourceCrop
+      ? { width: plan.outputWidth, height: croppedGifHeight(item.gifFrameHeight, plan.scale) }
+      : computeResizedGifDimensions(item.gifWidth, item.gifHeight, plan.outputWidth);
     const dimText =
-      item.gifWidth !== plan.outputWidth
+      item.sourceCrop || item.gifWidth !== plan.outputWidth
         ? `${formatNum(item.gifWidth)}×${formatNum(item.gifHeight)} → ${formatNum(resized.width)}×${formatNum(resized.height)} px`
         : `${formatNum(resized.width)}×${formatNum(resized.height)} px`;
     meta.textContent = `${dimText} · ${item.nodeName}`;
@@ -487,6 +512,53 @@ function renderPlanRow(item: ExportPlanItem, plan: ExportPlan): HTMLLIElement {
   }
   li.appendChild(meta);
 
+  return li;
+}
+
+function renderClippedGif(clipped: ClippedGif): HTMLLIElement {
+  const li = document.createElement('li');
+  li.className = 'issue-item issue-warn';
+
+  const text = document.createElement('div');
+  text.textContent = `“${clipped.nodeName}”이 상위 프레임에 잘려 있습니다 (위 ${clipped.clippedTop.toFixed(1)} px, 아래 ${clipped.clippedBottom.toFixed(1)} px).`;
+  li.appendChild(text);
+
+  const options: ReadonlyArray<readonly [GifClipMode, string]> = [
+    ['visible', `보이는 영역만 (높이 ${formatNum(clipped.visibleHeight)} px) · Figma 화면과 동일`],
+    ['full', `GIF 전체 (높이 ${formatNum(clipped.fullHeight)} px) · 가려진 부분까지 포함, 페이지가 길어짐`],
+  ];
+  for (const [mode, labelText] of options) {
+    const label = document.createElement('label');
+    label.className = 'clipped-option';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = `clip-mode-${clipped.sourceKey}`;
+    radio.checked = clipped.mode === mode;
+    radio.disabled = uiPhase === 'preparing';
+    radio.addEventListener('change', () => {
+      gifClipModes.set(clipped.sourceKey, mode);
+      if (uiPhase === 'ready-to-download') {
+        resetExportState();
+      }
+      renderAll();
+    });
+    const span = document.createElement('span');
+    span.textContent = labelText;
+    label.append(radio, span);
+    li.appendChild(label);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'issue-actions';
+  const locBtn = document.createElement('button');
+  locBtn.type = 'button';
+  locBtn.className = 'btn-mini';
+  locBtn.textContent = '위치 보기';
+  locBtn.addEventListener('click', () => {
+    postToMain({ type: 'focus-node', nodeId: clipped.nodeId });
+  });
+  actions.appendChild(locBtn);
+  li.appendChild(actions);
   return li;
 }
 
@@ -664,7 +736,7 @@ function renderAll(): void {
   // Blocking errors (always visible) & Warnings (1-depth collapsible)
   const errors = currentPlan?.errors ?? [];
   const importantWarnings = (currentPlan?.warnings ?? []).filter(
-    (w) => w.code !== 'gif-size-mismatch',
+    (w) => w.code !== 'gif-size-mismatch' && w.code !== 'gif-clipped-vertically',
   );
 
   const renderIssueItem = (issue: (typeof errors)[number]): HTMLLIElement => {
@@ -718,6 +790,10 @@ function renderAll(): void {
 
   const hasErrorBanner = errors.length > 0 || exportNotice?.tone === 'err';
   reportBar.classList.toggle('hidden', !hasErrorBanner);
+
+  const clippedGifs = currentPlan?.clippedGifs ?? [];
+  clippedSection.classList.toggle('hidden', clippedGifs.length === 0);
+  clippedList.replaceChildren(...clippedGifs.map(renderClippedGif));
 
   if (importantWarnings.length > 0) {
     warningsSection.classList.remove('hidden');
@@ -828,6 +904,7 @@ async function startExportJob(): Promise<void> {
 
       try {
         const resized = await resizeGifBytesAsync(manual.bytes, plan.outputWidth, {
+          ...getGifCropOptions(item, plan.scale),
           resizeFrame: frameResizer,
           onProgress: async (frameIdx, totalFrames) => {
             progressLabel.textContent = `GIF 너비 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
@@ -920,9 +997,9 @@ async function handleExportItemReady(
 
   if (msg.kind === 'gif') {
     try {
+      const planItem = plan.items.find((it) => it.index === msg.index);
       let sourceGifBytes = msg.bytes;
       if (sourceGifBytes.byteLength === 0) {
-        const planItem = plan.items.find((it) => it.index === msg.index);
         if (planItem && planItem.kind === 'gif' && planItem.sourceKind === 'manual') {
           const manual = manualMatches.get(planItem.sourceKey);
           if (!manual) {
@@ -935,8 +1012,21 @@ async function handleExportItemReady(
       const overlayDecoded = msg.overlayPng ? await decodePngToRgba(msg.overlayPng) : null;
       const bgDecoded = msg.backgroundPng ? await decodePngToRgba(msg.backgroundPng) : null;
 
+      const cropOptions = getGifCropOptions(planItem, plan.scale);
+      // The PNGs cover only the visible slice; line them up when the whole clipped GIF is exported.
+      if (planItem?.kind === 'gif' && planItem.gifFrameHeight > planItem.height && cropOptions.targetHeight) {
+        const offsetY = Math.round(planItem.sliceOffsetY * plan.scale);
+        for (const [png, fillByte] of [[overlayDecoded, 0], [bgDecoded, 255]] as const) {
+          if (png) {
+            png.rgba = padRgbaRows(png.rgba, png.width, cropOptions.targetHeight, offsetY, fillByte);
+            png.height = cropOptions.targetHeight;
+          }
+        }
+      }
+
       const frameResizer = createCanvasFrameResizer();
       const resized = await resizeGifBytesAsync(sourceGifBytes, plan.outputWidth, {
+        ...cropOptions,
         resizeFrame: frameResizer,
         backgroundRgba: bgDecoded?.rgba,
         overlayRgba: overlayDecoded?.rgba,
