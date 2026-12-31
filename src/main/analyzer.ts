@@ -4,13 +4,16 @@ import {
   isGifSignature,
   type AnalyzedImageFill,
   type DetectedImageFormat,
-  type FillCropTransform,
+  type LayerOutline,
   type GifInspectionResult,
+  type ImageTransform,
   type LocalBox,
 } from '../core';
 import { isTempExportNode, type ExportRootNode } from './renderer';
 
 const IMAGE_READ_CONCURRENCY = 4;
+const MAX_OUTLINE_LAYERS = 400;
+const OUTLINE_DEPTH = 2;
 
 type Matrix2x3 = readonly [readonly [number, number, number], readonly [number, number, number]];
 
@@ -31,6 +34,7 @@ interface CollectedFillCandidate {
   fillIndex: number;
   imageHash: string;
   scaleMode: string;
+  imageTransform: ImageTransform | null;
   layerWidth: number;
   layerHeight: number;
   localBox: LocalBox;
@@ -43,7 +47,6 @@ interface CollectedFillCandidate {
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
   visibleBox: LocalBox | null;
-  cropTransform: FillCropTransform | null;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   hasImageRotationOrFilters: boolean;
@@ -56,6 +59,7 @@ export interface FrameSceneAnalysis {
   fills: AnalyzedImageFill[];
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
+  layers: LayerOutline[];
 }
 
 function invertTransform(t: Transform): Matrix2x3 | null {
@@ -204,20 +208,6 @@ function clipBox(box: LocalBox, clipBoxes: readonly LocalBox[]): LocalBox | null
   return visible;
 }
 
-function getCropTransform(paint: ImagePaint): FillCropTransform | null {
-  const t = paint.scaleMode === 'CROP' ? paint.imageTransform : undefined;
-  if (
-    !t ||
-    Math.abs(t[0][1]) > COORD_EPSILON ||
-    Math.abs(t[1][0]) > COORD_EPSILON ||
-    t[0][0] <= 0 ||
-    t[1][1] <= 0
-  ) {
-    return null;
-  }
-  return { scaleX: t[0][0], scaleY: t[1][1], offsetX: t[0][2], offsetY: t[1][2] };
-}
-
 export function detectImageFormat(bytes: Uint8Array): DetectedImageFormat {
   if (isGifSignature(bytes)) {
     return 'GIF';
@@ -274,6 +264,14 @@ function isPaintVisible(paint: Paint | undefined): boolean {
     return false;
   }
   return (paint.opacity ?? 1) > 0;
+}
+
+function visibleFillTypes(node: SceneNode): string[] {
+  if (!('fills' in node)) return [];
+  if (node.fills === figma.mixed) return ['MIXED'];
+  return Array.isArray(node.fills)
+    ? (node.fills as readonly Paint[]).filter((p) => isPaintVisible(p)).map((p) => p.type)
+    : [];
 }
 
 function hasVisibleCornerRadius(node: SceneNode): boolean {
@@ -420,6 +418,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
   const mixedFillNodeNames: string[] = [];
   const imageStrokeCandidates: Array<{ nodeName: string; imageHash: string }> = [];
   const paintEntries: PaintOrderEntry[] = [];
+  const layers: LayerOutline[] = [];
   let paintCounter = 0;
 
   function walk(
@@ -453,6 +452,18 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
 
     const internalAncestors = isRoot ? [] : ancestors.filter((a) => a.id !== root.id);
     const { box: localBox, axisAligned: nodeAxisAligned } = getNodeLocalBox(rootInverse, node);
+
+    const fillTypes = visibleFillTypes(node);
+    const hasMedia = fillTypes.some((t) => t === 'IMAGE' || t === 'VIDEO' || t === 'MIXED');
+    if ((hasMedia || ancestors.length <= OUTLINE_DEPTH) && layers.length < MAX_OUTLINE_LAYERS) {
+      layers.push({
+        id: node.id,
+        type: node.type,
+        depth: ancestors.length,
+        ...localBox,
+        fills: fillTypes,
+      });
+    }
 
     if ('strokes' in node && Array.isArray(node.strokes)) {
       for (const stroke of node.strokes) {
@@ -526,6 +537,8 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
               fillIndex,
               imageHash: paint.imageHash ?? '',
               scaleMode: paint.scaleMode,
+              imageTransform:
+                paint.scaleMode === 'CROP' && paint.imageTransform ? paint.imageTransform : null,
               layerWidth: node.width,
               layerHeight: node.height,
               localBox,
@@ -538,7 +551,6 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
               hasUnsupportedBlendOrOpacity,
               hasMaskIssue,
               visibleBox,
-              cropTransform: getCropTransform(paint),
               hasMultipleImageFills,
               hasVisibleFillAboveGif,
               hasImageRotationOrFilters: hasImageRotationOrFilterValues(paint),
@@ -649,6 +661,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       fillIndex: c.fillIndex,
       imageHash: c.imageHash,
       scaleMode: c.scaleMode,
+      imageTransform: c.imageTransform,
       layerWidth: c.layerWidth,
       layerHeight: c.layerHeight,
       localLeft: c.localBox.left,
@@ -664,7 +677,6 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       hasUnsupportedBlendOrOpacity: c.hasUnsupportedBlendOrOpacity,
       hasMaskIssue: c.hasMaskIssue,
       visibleBox: c.visibleBox,
-      cropTransform: c.cropTransform,
       hasMultipleImageFills: c.hasMultipleImageFills,
       hasVisibleFillAboveGif: c.hasVisibleFillAboveGif,
       hasImageRotationOrFilters: c.hasImageRotationOrFilters,
@@ -682,6 +694,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
     fills,
     mixedFillNodeNames,
     unsupportedImageStrokeNodes: Array.from(unsupportedImageStrokeNodeSet),
+    layers,
   };
 }
 

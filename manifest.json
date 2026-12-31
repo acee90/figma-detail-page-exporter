@@ -7,6 +7,8 @@
   "editorType": ["figma"],
   "documentAccess": "dynamic-page",
   "networkAccess": {
-    "allowedDomains": ["none"]
+    "allowedDomains": ["https://reports.jeommechu.dev"],
+    "reasoning": "사용자가 버그 제보 버튼을 누를 때만 이름과 이미지를 뺀 진단 데이터를 전송합니다.",
+    "devAllowedDomains": ["http://localhost:8787"]
   }
 }

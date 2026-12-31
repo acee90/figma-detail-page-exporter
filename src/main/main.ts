@@ -20,6 +20,17 @@ function postToUi(message: MainToUiMessage): void {
   figma.ui.postMessage(message);
 }
 
+function errorDetails(err: unknown): { message: string; stack?: string } {
+  if (!(err instanceof Error)) {
+    return { message: String(err) };
+  }
+  return { message: err.message, ...(err.stack ? { stack: err.stack } : {}) };
+}
+
+function postError(err: unknown): void {
+  postToUi({ type: 'error', ...errorDetails(err) });
+}
+
 let activeAnalysisId = 0;
 let analyzedFrameId: string | null = null;
 let analyzedPage: PageNode | null = null;
@@ -127,6 +138,7 @@ function makeNonOkReport(
     fills: [],
     mixedFillNodeNames: [],
     unsupportedImageStrokeNodes: [],
+    layers: [],
     stale: false,
     cleanedTempNodes: cleanedOrphanCount,
   };
@@ -144,7 +156,7 @@ async function analyzeSelection(): Promise<void> {
     detachPageListener();
     postToUi({
       type: 'selection-report',
-      report: makeNonOkReport(analysisId, 'empty', '상세페이지 프레임을 하나 선택하세요.', null),
+      report: makeNonOkReport(analysisId, 'empty', '캔버스에서 상세페이지 프레임을 하나 선택하세요.', null),
     });
     return;
   }
@@ -155,7 +167,7 @@ async function analyzeSelection(): Promise<void> {
     detachPageListener();
     postToUi({
       type: 'selection-report',
-      report: makeNonOkReport(analysisId, 'multiple', '상세페이지 프레임을 하나만 선택하세요.', null),
+      report: makeNonOkReport(analysisId, 'multiple', '여러 개가 선택되어 있습니다. 상세페이지 프레임 하나만 선택하세요.', null),
     });
     return;
   }
@@ -178,6 +190,8 @@ async function analyzeSelection(): Promise<void> {
     });
     return;
   }
+
+  postToUi({ type: 'analysis-started' });
 
   const canvasX = node.absoluteTransform[0][2];
   const canvasY = node.absoluteTransform[1][2];
@@ -216,6 +230,7 @@ async function analyzeSelection(): Promise<void> {
     fills: sceneAnalysis.fills,
     mixedFillNodeNames: sceneAnalysis.mixedFillNodeNames,
     unsupportedImageStrokeNodes: sceneAnalysis.unsupportedImageStrokeNodes,
+    layers: sceneAnalysis.layers,
     stale: false,
     cleanedTempNodes: cleanedOrphanCount,
   };
@@ -282,7 +297,7 @@ async function runSequentialExport(
 
     const needsRenderSession = items.some(
       (item: ExportJobRequestItem) =>
-        item.kind === 'jpeg' || (item.kind === 'gif' && (item.hasOverlay || item.hasTransparency)),
+        item.kind === 'jpeg' || (item.kind === 'gif' && (item.hasOverlay || item.needsBackground)),
     );
     if (needsRenderSession) {
       postToUi({
@@ -352,7 +367,7 @@ async function runSequentialExport(
             });
             return;
           }
-        } else if (!item.hasOverlay && !item.hasTransparency) {
+        } else if (!item.hasOverlay && !item.needsBackground) {
           // UI already holds the validated manual GIF bytes and no Figma layer compositing is needed.
           continue;
         }
@@ -362,7 +377,7 @@ async function runSequentialExport(
         if (session && item.hasOverlay) {
           overlayPng = await session.renderGifOverlay(item.top, item.bottom, item.nodeId);
         }
-        if (session && item.hasTransparency) {
+        if (session && item.needsBackground) {
           backgroundPng = await session.renderGifBackground(item.top, item.bottom, item.nodeId);
         }
         if (isJobCancelled(jobId)) {
@@ -431,7 +446,7 @@ async function runSequentialExport(
     postToUi({
       type: 'export-failed',
       jobId,
-      message: err instanceof Error ? err.message : String(err),
+      ...errorDetails(err),
     });
   } finally {
     session?.dispose();
@@ -456,7 +471,7 @@ figma.on('selectionchange', () => {
   if (isExporting) {
     return;
   }
-  void analyzeSelection();
+  analyzeSelection().catch(postError);
 });
 
 figma.on('close', () => {
@@ -477,6 +492,9 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
   try {
     switch (msg.type) {
       case 'ready':
+        postToUi({ type: 'env-info', editorType: figma.editorType, apiVersion: figma.apiVersion });
+        await analyzeSelection();
+        break;
       case 'analyze-selection':
         await analyzeSelection();
         break;
@@ -548,9 +566,6 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
         break;
     }
   } catch (err) {
-    postToUi({
-      type: 'error',
-      message: err instanceof Error ? err.message : String(err),
-    });
+    postError(err);
   }
 };

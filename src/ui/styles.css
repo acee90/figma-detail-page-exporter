@@ -28,6 +28,8 @@ body {
   font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   font-size: 11px;
   line-height: 1.4;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
@@ -216,6 +218,41 @@ body {
 .figma-export-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.figma-export-btn.is-loading {
+  opacity: 1;
+  color: var(--text-secondary);
+  cursor: progress;
+}
+
+.spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--text-secondary);
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+
+/* 다시 분석하는 동안 이전 결과를 흐리게 둔다. */
+.app[aria-busy='true'] :is(.issues-box, .clipped-section, .preview-section) {
+  opacity: 0.5;
 }
 
 .figma-export-btn-ready {
@@ -433,12 +470,17 @@ body {
 }
 
 /* Notices & Issues */
-.selection-hint {
-  margin: 0;
+.export-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   color: var(--text-secondary);
-  text-align: center;
-  padding: 2px 0;
+}
+
+.export-guide .btn-mini {
+  flex-shrink: 0;
 }
 
 .notice {
@@ -468,11 +510,33 @@ body {
   flex-direction: column;
 }
 
-.report-bar {
+.report-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.report-row .btn-mini {
+  flex-shrink: 0;
+}
+
+.report-note {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: 11px;
+  background: var(--bg);
+  color: inherit;
+}
+
+.report-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   padding: 5px 8px;
   border-radius: 5px;
   background: var(--bg-secondary);
@@ -505,38 +569,6 @@ body {
 
 .clipped-option input {
   margin: 2px 0 0;
-}
-
-.warnings-section {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.warnings-toggle {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--bg-secondary);
-  border-radius: 5px;
-  padding: 5px 8px;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: var(--warn-text);
-  font-family: inherit;
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.warnings-toggle:hover {
-  background: var(--bg-hover);
-}
-
-.warnings-content {
-  max-height: 180px;
-  overflow-y: auto;
 }
 
 .issues-list,
@@ -720,6 +752,15 @@ body {
   font-size: 10px;
   color: var(--text);
   cursor: pointer;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .hidden {

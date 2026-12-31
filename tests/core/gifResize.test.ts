@@ -134,40 +134,6 @@ describe('core/gifResize', () => {
   });
 });
 
-describe('sourceCrop', () => {
-  const original = loadFixture('01-basic-opaque-860x480.gif');
-
-  it('keeps only the requested rows on every frame, with timing intact', async () => {
-    const sourceCrop = { x: 0, y: 100, width: 860, height: 200 };
-    const out = resizeGifBytes(original, 860, { sourceCrop, targetHeight: 200 });
-    const asyncOut = await resizeGifBytesAsync(original, 860, { sourceCrop, targetHeight: 200 });
-    expect(asyncOut.bytes).toEqual(out);
-
-    const before = decodeGif(original);
-    const after = decodeGif(out);
-    expect([after.width, after.height, after.loopCount]).toEqual([860, 200, before.loopCount]);
-    expect(after.frames.map((f) => f.delayCs)).toEqual(before.frames.map((f) => f.delayCs));
-    after.frames.forEach((frame, i) => {
-      const expected = before.frames[i]!.rgba.subarray(100 * 860 * 4, 300 * 860 * 4);
-      let maxDiff = 0;
-      for (let p = 0; p < expected.length; p += 1) {
-        maxDiff = Math.max(maxDiff, Math.abs(expected[p]! - frame.rgba[p]!));
-      }
-      expect(maxDiff).toBeLessThanOrEqual(8);
-    });
-  });
-
-  it('fills areas outside the GIF with the background', () => {
-    const out = decodeGif(
-      resizeGifBytes(original, 860, {
-        sourceCrop: { x: 0, y: -10, width: 860, height: 50 },
-        targetHeight: 50,
-      }),
-    );
-    expect(Array.from(out.frames[0]!.rgba.subarray(0, 4))).toEqual([255, 255, 255, 255]);
-  });
-});
-
 describe('padRgbaRows', () => {
   it('offsets rows and clamps rows that do not fit', () => {
     const src = new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]);
