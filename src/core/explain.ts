@@ -9,8 +9,6 @@ export interface ExportedFile {
   bytes: number;
 }
 
-const MAX_LINES = 150;
-
 function range(top: number, bottom: number): string {
   const fmt = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
   return `Y ${fmt(top)}~${fmt(bottom)}`;
@@ -84,10 +82,4 @@ export function explainUnsplitMedia(
     if (reason) lines.push(`${layer.type} ${layer.id} ${range(layer.top, layer.bottom)} | ${reason}`);
   }
   return lines;
-}
-
-export function limitLines(lines: readonly string[]): string[] {
-  return lines.length <= MAX_LINES
-    ? [...lines]
-    : [...lines.slice(0, MAX_LINES), `…외 ${lines.length - MAX_LINES}건`];
 }

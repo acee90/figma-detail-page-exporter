@@ -177,18 +177,26 @@
       </section>
 
       <div id="report-bar" class="report-bar hidden">
-        <input
-          id="report-note"
-          class="report-note"
-          type="text"
-          maxlength="300"
-          placeholder="결과가 이상한가요? 예: 두 번째 GIF 위가 잘림"
-          aria-label="문제 설명 (선택)"
-        />
         <div class="report-row">
-          <span class="report-bar-label">이름·이미지 없이 레이어 배치와 분할 결과만 전송</span>
-          <button id="bug-report-btn" class="btn-mini" type="button">버그 제보</button>
+          <input
+            id="report-note"
+            class="report-note"
+            type="text"
+            maxlength="300"
+            placeholder="어떤 점이 이상한가요?"
+            aria-label="문제 설명 (선택)"
+          />
+          <span class="tooltip-anchor">
+            <button id="save-report-btn" class="btn-mini" type="button" aria-describedby="report-tooltip">
+              리포트용 JSON 저장
+            </button>
+            <span id="report-tooltip" class="tooltip" role="tooltip">
+              레이어 배치와 분할 결과를 파일로 저장합니다. 이름은 가리고 이미지는 담지 않습니다. 저장한 파일을
+              플러그인 페이지의 지원 연락처로 보내 주세요.
+            </span>
+          </span>
         </div>
+        <p id="report-status" class="report-status" role="status"></p>
       </div>
 
       <!-- Native Figma "> Preview" Disclosure -->

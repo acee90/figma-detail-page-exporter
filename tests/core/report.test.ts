@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MAX_REPORT_CHARS,
   buildBugReport,
   redactNames,
   buildExportPlan,
@@ -56,20 +55,16 @@ describe('redactNames', () => {
 });
 
 describe('buildBugReport', () => {
-  it('includes the failure message and stack', () => {
-    const report = buildBugReport({
-      ...base,
-      failure: { time: 't', message: 'boom', stack: 'Error: boom\n at render' },
-    });
-    expect(report).toContain('- 오류: boom');
-    expect(report).toContain('at render');
-  });
-
-  it('stays within the issue body limit', () => {
-    const fills = Array.from({ length: 2000 }, (_, i) => fill(`${i}:0`, 'x'.repeat(100)));
-    const report = buildBugReport({ ...base, selection: selection({ fills }) });
-    expect(report.length).toBeLessThanOrEqual(MAX_REPORT_CHARS);
-    expect(report).toContain('</details>');
+  it('saves valid JSON with the note, failure message and stack', () => {
+    const report = JSON.parse(
+      buildBugReport({
+        ...base,
+        note: ' 위가 잘림 ',
+        failure: { time: 't', message: 'boom', stack: 'Error: boom\n at render' },
+      }),
+    );
+    expect(report).toMatchObject({ note: '위가 잘림', error: 'boom', cuts: [], blockedBy: [] });
+    expect(report.failure.stack).toContain('at render');
   });
 
   it('explains height cuts and flags files whose size differs from the plan', () => {
@@ -87,7 +82,7 @@ describe('buildBugReport', () => {
     ];
     const report = buildBugReport({ ...base, plan, lastExport: { plan, files } });
     expect(report).toContain(
-      'export-01.jpg Y 0~2000 | user-max-height 2000 | 레이어 기준 860×2000 / 실제 860×2000\n',
+      'export-01.jpg Y 0~2000 | user-max-height 2000 | 레이어 기준 860×2000 / 실제 860×2000"',
     );
     expect(report).toContain('frame-end | 레이어 기준 860×500 / 실제 860×499 ⚠ 크기 다름');
   });
