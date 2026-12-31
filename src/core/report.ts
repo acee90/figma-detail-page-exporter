@@ -2,7 +2,7 @@ import { explainCuts, explainUnsplitMedia, limitLines, type ExportedFile } from 
 import type { SelectionReport } from './messages';
 import type { ExportPlan } from './planner';
 
-export const PLUGIN_VERSION = '0.2.0';
+export const PLUGIN_VERSION = '0.1.1';
 /** 제보 수신 Worker(worker/). 주소를 바꾸면 manifest.json의 networkAccess도 함께 바꾼다. */
 export const REPORT_ENDPOINT = 'https://reports.jeommechu.dev/report';
 /** GitHub 이슈 본문 상한(65,536자)보다 여유 있게 잡는다. */
