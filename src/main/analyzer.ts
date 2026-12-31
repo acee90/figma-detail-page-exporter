@@ -195,10 +195,13 @@ function intersectBoxes(a: LocalBox, b: LocalBox): LocalBox | null {
   return { left, top, right, bottom };
 }
 
-function boxesStrictlyOverlap(a: LocalBox, b: LocalBox): boolean {
+/** 맞닿은 레이어도 좌표 오차로 0.001px쯤 겹친다. 화면에 보이지 않는 겹침은 합성하지 않는다. */
+const MIN_VISIBLE_OVERLAP_PX = 0.05;
+
+export function boxesVisiblyOverlap(a: LocalBox, b: LocalBox): boolean {
   return (
-    Math.min(a.right, b.right) - Math.max(a.left, b.left) > COORD_EPSILON &&
-    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > COORD_EPSILON
+    Math.min(a.right, b.right) - Math.max(a.left, b.left) > MIN_VISIBLE_OVERLAP_PX &&
+    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > MIN_VISIBLE_OVERLAP_PX
   );
 }
 
@@ -672,7 +675,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       if (entry.node.id === c.nodeId || entry.ancestorIds.has(c.nodeId)) {
         continue;
       }
-      if (c.visibleBox && boxesStrictlyOverlap(c.visibleBox, entry.clippedRenderBox)) {
+      if (c.visibleBox && boxesVisiblyOverlap(c.visibleBox, entry.clippedRenderBox)) {
         if (!seenOccluding.has(entry.node.name)) {
           seenOccluding.add(entry.node.name);
           occludingNames.push(entry.node.name);
