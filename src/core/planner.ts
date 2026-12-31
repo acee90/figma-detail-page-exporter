@@ -10,6 +10,47 @@ export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 export type GifSourceKind = 'auto' | 'manual';
 export type StaticExportFormat = 'JPG' | 'PNG';
 
+/** Clip boundaries within this distance of the layer edge are treated as rounding noise. */
+export const CLIP_TOLERANCE_PX = 0.5;
+
+/** A box in root-frame coordinates. */
+export interface LocalBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/** CROP fill mapping from layer unit space to image unit space: image = scale * layer + offset. */
+export interface FillCropTransform {
+  scaleX: number;
+  scaleY: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+/** Integer rect in GIF pixels. May extend past the image, where it is transparent. */
+export interface GifSourceCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** How to export a vertically clipped GIF: only its visible part, or the whole layer. */
+export type GifClipMode = 'visible' | 'full';
+
+export interface ClippedGif {
+  sourceKey: string;
+  nodeId: string;
+  nodeName: string;
+  mode: GifClipMode;
+  clippedTop: number;
+  clippedBottom: number;
+  visibleHeight: number;
+  fullHeight: number;
+}
+
 export interface GifPlacementInput {
   sourceKey: string;
   nodeId: string;
@@ -31,7 +72,12 @@ export interface GifPlacementInput {
   hasVisibleEffects: boolean;
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
-  isClippedByAncestor: boolean;
+  /** Part of the layer left visible by clipping ancestors, or null when fully hidden. */
+  visibleBox: LocalBox | null;
+  /** Null unless scaleMode is CROP with an axis-aligned, unflipped transform. */
+  cropTransform: FillCropTransform | null;
+  /** Defaults to 'visible'. Only used when the layer is vertically clipped. */
+  clipMode?: GifClipMode;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   scaleMode: string;
@@ -84,6 +130,12 @@ export type ExportPlanItem =
       manualFileName: string | null;
       hasOverlay: boolean;
       hasTransparency: boolean;
+      /** Set when the layer is vertically clipped: the GIF region to export. */
+      sourceCrop: GifSourceCrop | null;
+      /** Height of the exported GIF in frame px. Exceeds "height" when a clipped GIF is exported whole. */
+      gifFrameHeight: number;
+      /** Distance in frame px from the exported GIF's top edge to this slice's top. */
+      sliceOffsetY: number;
     };
 
 export interface ExportPlanInput {
@@ -114,6 +166,7 @@ export interface ExportPlan {
   userMaxStaticHeight: number | null;
   autoSplitOccurred: boolean;
   items: ExportPlanItem[];
+  clippedGifs: ClippedGif[];
   errors: PlanIssue[];
   warnings: PlanIssue[];
 }
@@ -124,11 +177,62 @@ interface ValidatedGifInterval {
   bottom: number;
   gifWidth: number;
   gifHeight: number;
+  sourceCrop: GifSourceCrop | null;
+  gifFrameHeight: number;
+  sliceOffsetY: number;
   warnings: string[];
 }
 
 function isNearInteger(value: number): boolean {
   return Number.isFinite(value) && Math.abs(value - Math.round(value)) <= COORD_EPSILON;
+}
+
+/**
+ * Maps the visible part of a layer back to GIF pixels, following the fill's scale mode.
+ * Returns null when the fill mapping is unknown.
+ */
+export function computeGifSourceCrop(
+  layer: LocalBox,
+  visible: LocalBox,
+  gifWidth: number,
+  gifHeight: number,
+  scaleMode: string,
+  cropTransform: FillCropTransform | null,
+): GifSourceCrop | null {
+  const layerW = layer.right - layer.left;
+  const layerH = layer.bottom - layer.top;
+  if (layerW <= 0 || layerH <= 0) {
+    return null;
+  }
+
+  // GIF pixels per layer pixel, and the GIF pixel at the layer's top-left corner.
+  let perX: number;
+  let perY: number;
+  let originX: number;
+  let originY: number;
+  if (scaleMode === 'CROP') {
+    if (!cropTransform) {
+      return null;
+    }
+    perX = (cropTransform.scaleX * gifWidth) / layerW;
+    perY = (cropTransform.scaleY * gifHeight) / layerH;
+    originX = cropTransform.offsetX * gifWidth;
+    originY = cropTransform.offsetY * gifHeight;
+  } else if (scaleMode === 'FILL' || scaleMode === 'FIT') {
+    const pick = scaleMode === 'FILL' ? Math.min : Math.max;
+    perX = pick(gifWidth / layerW, gifHeight / layerH);
+    perY = perX;
+    originX = (gifWidth - layerW * perX) / 2;
+    originY = (gifHeight - layerH * perY) / 2;
+  } else {
+    return null;
+  }
+
+  const x = Math.round(originX + (visible.left - layer.left) * perX);
+  const y = Math.round(originY + (visible.top - layer.top) * perY);
+  const right = Math.round(originX + (visible.right - layer.left) * perX);
+  const bottom = Math.round(originY + (visible.bottom - layer.top) * perY);
+  return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) };
 }
 
 function describeTransparencyIssue(issue: GifTransparencyIssue): string {
@@ -297,10 +401,33 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
   }
 
   const validGifs: ValidatedGifInterval[] = [];
+  const clippedGifs: ClippedGif[] = [];
 
   for (const candidate of activeGifCandidates) {
     let candidateOk = true;
     const itemWarnings: string[] = [];
+    const visible = candidate.visibleBox;
+
+    if (!visible || Math.round(visible.bottom) <= Math.round(visible.top)) {
+      pushWarning(
+        'gif-fully-clipped',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        `“${candidate.nodeName}”은 상위 프레임 클리핑으로 화면에 보이지 않아 GIF로 분리하지 않습니다.`,
+      );
+      continue;
+    }
+
+    const clippedTop = visible.top - candidate.localTop;
+    const clippedBottom = candidate.localBottom - visible.bottom;
+    const clippedLeft = visible.left - candidate.localLeft;
+    const clippedRight = candidate.localRight - visible.right;
+    const clipLimit = CLIP_TOLERANCE_PX + COORD_EPSILON;
+    const isClippedVertically = clippedTop > clipLimit || clippedBottom > clipLimit;
+    const isClippedHorizontally = clippedLeft > clipLimit || clippedRight > clipLimit;
+    const exportFull = isClippedVertically && candidate.clipMode === 'full';
+    let sourceCrop: GifSourceCrop | null = null;
 
     if (unconfirmedSet.has(candidate.sourceKey)) {
       candidateOk = false;
@@ -414,15 +541,60 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       );
     }
 
-    if (candidate.isClippedByAncestor) {
+    if (isClippedHorizontally) {
       candidateOk = false;
       pushError(
         'gif-clipped-by-ancestor',
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”이 상위 프레임 클리핑 영역에 의해 잘려 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}”의 좌우가 상위 프레임 클리핑 영역에 의해 잘려 있어(왼쪽 ${clippedLeft.toFixed(1)} px, 오른쪽 ${clippedRight.toFixed(1)} px) 지원하지 않습니다.`,
       );
+    } else if (isClippedVertically && candidate.gifInspection?.ok) {
+      const layerBox: LocalBox = {
+        left: candidate.localLeft,
+        top: candidate.localTop,
+        right: candidate.localRight,
+        bottom: candidate.localBottom,
+      };
+      sourceCrop = computeGifSourceCrop(
+        layerBox,
+        exportFull ? layerBox : visible,
+        candidate.gifInspection.width,
+        candidate.gifInspection.height,
+        candidate.scaleMode,
+        candidate.cropTransform,
+      );
+      if (sourceCrop) {
+        const msg = `“${candidate.nodeName}”이 상위 프레임에 의해 잘려 있어(위 ${clippedTop.toFixed(1)} px, 아래 ${clippedBottom.toFixed(1)} px) ${exportFull ? '가려진 부분까지 전체를' : '보이는 영역만'} GIF로 내보냅니다.`;
+        clippedGifs.push({
+          sourceKey: candidate.sourceKey,
+          nodeId: candidate.nodeId,
+          nodeName: candidate.nodeName,
+          mode: exportFull ? 'full' : 'visible',
+          clippedTop,
+          clippedBottom,
+          visibleHeight: Math.round(visible.bottom) - Math.round(visible.top),
+          fullHeight: Math.round(candidate.localBottom - candidate.localTop),
+        });
+        itemWarnings.push(msg);
+        pushWarning(
+          'gif-clipped-vertically',
+          candidate.nodeId,
+          candidate.nodeName,
+          candidate.sourceKey,
+          msg,
+        );
+      } else if (candidate.scaleMode === 'CROP') {
+        candidateOk = false;
+        pushError(
+          'gif-clipped-by-ancestor',
+          candidate.nodeId,
+          candidate.nodeName,
+          candidate.sourceKey,
+          `“${candidate.nodeName}”이 상위 프레임에 의해 잘려 있고 이미지 크롭에 회전 또는 반전이 있어 보이는 영역을 계산할 수 없습니다.`,
+        );
+      }
     }
 
     if (candidate.hasMultipleImageFills) {
@@ -456,7 +628,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.sourceKey,
         `“${candidate.nodeName}”의 이미지 채우기 모드(${candidate.scaleMode})는 지원하지 않습니다. FILL, FIT 또는 CROP으로 설정하세요.`,
       );
-    } else if (candidate.scaleMode === 'CROP') {
+    } else if (candidate.scaleMode === 'CROP' && !isClippedVertically) {
       const msg = `“${candidate.nodeName}”의 채우기 모드가 CROP입니다. 원본 GIF 바이트는 크롭 없이 그대로 저장됩니다.`;
       itemWarnings.push(msg);
       pushWarning('gif-crop-mode', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
@@ -501,9 +673,9 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       Math.abs(candidate.localLeft) <= 0.5 + COORD_EPSILON &&
       Math.abs(candidate.localRight - frameWidth) <= 0.5 + COORD_EPSILON;
     const isIntegerVertical =
-      isNearInteger(candidate.localTop) && isNearInteger(candidate.localBottom);
-    const roundedTop = Math.round(candidate.localTop);
-    const roundedBottom = Math.round(candidate.localBottom);
+      isNearInteger(visible.top) && isNearInteger(visible.bottom);
+    const roundedTop = Math.round(visible.top);
+    const roundedBottom = Math.round(visible.bottom);
     const isInsideFrame =
       rootValid && roundedTop >= 0 && roundedBottom > roundedTop && roundedBottom <= frameHeight;
 
@@ -519,7 +691,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     }
 
     if (!isIntegerVertical) {
-      const msg = `“${candidate.nodeName}”의 소수점 Y 좌표(${candidate.localTop.toFixed(2)}..${candidate.localBottom.toFixed(2)})를 정수(${roundedTop}..${roundedBottom})로 반올림해 분할합니다.`;
+      const msg = `“${candidate.nodeName}”의 소수점 Y 좌표(${visible.top.toFixed(2)}..${visible.bottom.toFixed(2)})를 정수(${roundedTop}..${roundedBottom})로 반올림해 분할합니다.`;
       itemWarnings.push(msg);
       pushWarning(
         'gif-fractional-vertical-rounded',
@@ -546,7 +718,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       const gifW = candidate.gifInspection.width;
       const gifH = candidate.gifInspection.height;
 
-      if (outputWidth > 0 && outputWidth !== gifW) {
+      if (!sourceCrop && outputWidth > 0 && outputWidth !== gifW) {
         const resizedH = Math.max(1, Math.round(gifH * (outputWidth / gifW)));
         const msg = `“${candidate.nodeName}” 원본 GIF(${gifW}×${gifH} px)의 너비를 출력 폭(${outputWidth}×${resizedH} px)에 맞춰 자동 리사이즈합니다.`;
         itemWarnings.push(msg);
@@ -579,6 +751,11 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         bottom: roundedBottom,
         gifWidth: candidate.gifInspection.width,
         gifHeight: candidate.gifInspection.height,
+        sourceCrop,
+        gifFrameHeight: exportFull
+          ? Math.round(candidate.localBottom - candidate.localTop)
+          : roundedBottom - roundedTop,
+        sliceOffsetY: exportFull ? Math.max(0, clippedTop) : 0,
         warnings: itemWarnings,
       });
     }
@@ -614,6 +791,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       userMaxStaticHeight: input.maxStaticHeight,
       autoSplitOccurred: false,
       items: [],
+      clippedGifs,
       errors,
       warnings,
     };
@@ -680,7 +858,17 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       sourceKind: gif.candidate.sourceKind,
       manualFileName: gif.candidate.manualFileName,
       hasOverlay: gif.candidate.occludingLayerNames.length > 0,
-      hasTransparency: gif.candidate.gifInspection?.ok === true && gif.candidate.gifInspection.transparencyIssue !== null,
+      hasTransparency:
+        (gif.candidate.gifInspection?.ok === true &&
+          gif.candidate.gifInspection.transparencyIssue !== null) ||
+        (gif.sourceCrop !== null &&
+          (gif.sourceCrop.x < 0 ||
+            gif.sourceCrop.y < 0 ||
+            gif.sourceCrop.x + gif.sourceCrop.width > gif.gifWidth ||
+            gif.sourceCrop.y + gif.sourceCrop.height > gif.gifHeight)),
+      sourceCrop: gif.sourceCrop,
+      gifFrameHeight: gif.gifFrameHeight,
+      sliceOffsetY: gif.sliceOffsetY,
     });
     cursor = gif.bottom;
   }
@@ -747,6 +935,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     userMaxStaticHeight: input.maxStaticHeight,
     autoSplitOccurred,
     items: errors.length === 0 ? items : [],
+    clippedGifs,
     errors,
     warnings,
   };

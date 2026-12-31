@@ -9,6 +9,13 @@ import {
 
 export const TEMP_PLUGIN_DATA_KEY = 'dpe_temp_export_job';
 
+/** Node types that can be exported as a detail page. Auto layout frames are FRAME nodes. */
+export type ExportRootNode = FrameNode | ComponentNode | InstanceNode;
+
+export function isExportRootNode(node: BaseNode): node is ExportRootNode {
+  return node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'INSTANCE';
+}
+
 const activeTempWrappers = new Set<FrameNode>();
 const knownTempNodeIds = new Set<string>();
 
@@ -86,7 +93,7 @@ function computeOffCanvasIntegerOrigin(page: PageNode): { x: number; y: number }
 }
 
 export async function createJpegRenderSession(
-  root: FrameNode,
+  root: ExportRootNode,
   jobId: string,
   frameWidth: number,
   frameHeight: number,
@@ -134,7 +141,8 @@ export async function createJpegRenderSession(
       }
     }
 
-    const clone = root.clone();
+    // Rendering an instance avoids adding a duplicate main component to the file.
+    const clone = root.type === 'COMPONENT' ? root.createInstance() : root.clone();
     clone.setPluginData(TEMP_PLUGIN_DATA_KEY, jobId);
     knownTempNodeIds.add(clone.id);
     wrapper.appendChild(clone);
@@ -204,7 +212,7 @@ export async function createJpegRenderSession(
       return bytes;
     };
 
-function getNodeIndexPath(root: FrameNode, targetId: string): number[] | null {
+function getNodeIndexPath(root: ExportRootNode, targetId: string): number[] | null {
   function walk(node: SceneNode, path: number[]): number[] | null {
     if (node.id === targetId) {
       return path;
@@ -223,7 +231,7 @@ function getNodeIndexPath(root: FrameNode, targetId: string): number[] | null {
 }
 
 function resolveCloneTarget(
-  clone: FrameNode,
+  clone: ExportRootNode,
   path: readonly number[],
 ): { target: SceneNode; ancestorIds: Set<string> } | null {
   const ancestorIds = new Set<string>([clone.id]);

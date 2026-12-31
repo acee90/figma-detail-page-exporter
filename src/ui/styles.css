@@ -484,6 +484,29 @@ body {
   color: var(--text-secondary);
 }
 
+.clipped-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clipped-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.clipped-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  cursor: pointer;
+}
+
+.clipped-option input {
+  margin: 2px 0 0;
+}
+
 .warnings-section {
   display: flex;
   flex-direction: column;

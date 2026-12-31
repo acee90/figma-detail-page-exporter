@@ -1,4 +1,5 @@
 import { inspectGifBytes } from './gif';
+import type { GifSourceCrop } from './planner';
 
 export interface DecodedGifFrame {
   rgba: Uint8ClampedArray;
@@ -22,6 +23,8 @@ export type FrameResizerFn = (
 
 export interface ResizeGifOptions {
   targetHeight?: number;
+  /** Region of the source to export. Areas outside the image are transparent. */
+  sourceCrop?: GifSourceCrop;
   resizeFrame?: FrameResizerFn;
   forceReencode?: boolean;
   backgroundRgba?: Uint8ClampedArray;
@@ -994,6 +997,44 @@ export function compositeRgbaFrame(
 }
 
 /**
+ * Places an RGBA image at a vertical offset on a taller canvas whose other bytes are fillByte
+ * (0 = transparent, 255 = opaque white).
+ */
+export function padRgbaRows(
+  src: Uint8ClampedArray,
+  width: number,
+  targetHeight: number,
+  offsetY: number,
+  fillByte: 0 | 255,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * targetHeight * 4).fill(fillByte);
+  const start = Math.min(out.length, Math.max(0, offsetY) * width * 4);
+  out.set(src.subarray(0, out.length - start), start);
+  return out;
+}
+
+function cropRgba(
+  src: Uint8ClampedArray,
+  srcWidth: number,
+  srcHeight: number,
+  crop: GifSourceCrop,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(crop.width * crop.height * 4);
+  const x0 = Math.max(0, crop.x);
+  const x1 = Math.min(srcWidth, crop.x + crop.width);
+  const y0 = Math.max(0, crop.y);
+  const y1 = Math.min(srcHeight, crop.y + crop.height);
+  if (x1 <= x0) {
+    return out;
+  }
+  for (let y = y0; y < y1; y += 1) {
+    const row = src.subarray((y * srcWidth + x0) * 4, (y * srcWidth + x1) * 4);
+    out.set(row, ((y - crop.y) * crop.width + (x0 - crop.x)) * 4);
+  }
+  return out;
+}
+
+/**
  * Synchronously resizes and/or composites an animated GIF to the specified targetWidth.
  * If dimensions already match and no compositing/reencoding is needed, returns original bytes.
  */
@@ -1007,12 +1048,16 @@ export function resizeGifBytes(
     throw new Error(`GIF 리사이즈 실패: ${info.detail}`);
   }
 
-  const dims = computeResizedGifDimensions(info.width, info.height, targetWidth);
+  const crop = options.sourceCrop;
+  const srcW = crop ? crop.width : info.width;
+  const srcH = crop ? crop.height : info.height;
+  const dims = computeResizedGifDimensions(srcW, srcH, targetWidth);
   const dstW = dims.width;
   const dstH = options.targetHeight ? Math.max(1, Math.round(options.targetHeight)) : dims.height;
 
   const needsReencode =
     Boolean(options.forceReencode) ||
+    crop !== undefined ||
     Boolean(options.backgroundRgba) ||
     Boolean(options.overlayRgba) ||
     info.transparencyIssue !== null ||
@@ -1029,10 +1074,11 @@ export function resizeGifBytes(
   writeGifHeader(writer, dstW, dstH, decoded.loopCount);
 
   for (const frame of decoded.frames) {
+    const sourceRgba = crop
+      ? cropRgba(frame.rgba, decoded.width, decoded.height, crop)
+      : frame.rgba;
     const resizedRgba =
-      decoded.width === dstW && decoded.height === dstH
-        ? frame.rgba
-        : resizer(frame.rgba, decoded.width, decoded.height, dstW, dstH);
+      srcW === dstW && srcH === dstH ? sourceRgba : resizer(sourceRgba, srcW, srcH, dstW, dstH);
     const composited = compositeRgbaFrame(resizedRgba, dstW, dstH, {
       backgroundRgba: options.backgroundRgba,
       overlayRgba: options.overlayRgba,
@@ -1059,12 +1105,16 @@ export async function resizeGifBytesAsync(
     throw new Error(`GIF 리사이즈 실패: ${info.detail}`);
   }
 
-  const dims = computeResizedGifDimensions(info.width, info.height, targetWidth);
+  const crop = options.sourceCrop;
+  const srcW = crop ? crop.width : info.width;
+  const srcH = crop ? crop.height : info.height;
+  const dims = computeResizedGifDimensions(srcW, srcH, targetWidth);
   const dstW = dims.width;
   const dstH = options.targetHeight ? Math.max(1, Math.round(options.targetHeight)) : dims.height;
 
   const needsReencode =
     Boolean(options.forceReencode) ||
+    crop !== undefined ||
     Boolean(options.backgroundRgba) ||
     Boolean(options.overlayRgba) ||
     info.transparencyIssue !== null ||
@@ -1085,10 +1135,11 @@ export async function resizeGifBytesAsync(
     if (options.onProgress) {
       await options.onProgress(i + 1, decoded.frames.length);
     }
+    const sourceRgba = crop
+      ? cropRgba(frame.rgba, decoded.width, decoded.height, crop)
+      : frame.rgba;
     const resizedRgba =
-      decoded.width === dstW && decoded.height === dstH
-        ? frame.rgba
-        : resizer(frame.rgba, decoded.width, decoded.height, dstW, dstH);
+      srcW === dstW && srcH === dstH ? sourceRgba : resizer(sourceRgba, srcW, srcH, dstW, dstH);
     const composited = compositeRgbaFrame(resizedRgba, dstW, dstH, {
       backgroundRgba: options.backgroundRgba,
       overlayRgba: options.overlayRgba,
