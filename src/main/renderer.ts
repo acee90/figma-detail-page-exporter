@@ -1,6 +1,8 @@
 import {
   COORD_EPSILON,
   getVerifiedMaxJpegHeight,
+  hasMotionKeyframes,
+  isGifSignature,
   MAX_JPEG_PIXEL_AREA,
   readJpegDimensions,
   readPngDimensions,
@@ -23,6 +25,8 @@ export interface JpegRenderSession {
   renderSegment(top: number, bottom: number): Promise<Uint8Array>;
   renderGifOverlay(top: number, bottom: number, gifNodeId: string): Promise<Uint8Array>;
   renderGifBackground(top: number, bottom: number, gifNodeId: string): Promise<Uint8Array>;
+  /** Renders the Motion timeline of everything inside [top, bottom) to a looping GIF. */
+  renderMotionGif(top: number, bottom: number): Promise<Uint8Array>;
   dispose(): void;
 }
 
@@ -378,7 +382,65 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
     const renderGifBackground = (top: number, bottom: number, gifNodeId: string) =>
       renderGifLayerPng(top, bottom, gifNodeId, 'background');
 
-    return { renderSegment, renderGifOverlay, renderGifBackground, dispose };
+    let motionPrepared = false;
+    const prepareMotion = (): void => {
+      // The page frame's own animation would move the clone out of the slice window.
+      for (const style of clone.animationStyles) {
+        clone.removeAnimationStyle(style.id);
+      }
+      for (const name of Object.keys(clone.manualKeyframeTracks)) {
+        if (name !== 'fills' && name !== 'strokes' && name !== 'effects') {
+          clone.removeManualKeyframeTrack({
+            type: 'PROPERTY',
+            name: name as KeyframePropertyFieldName,
+          });
+        }
+      }
+
+      const animated = clone.findOne((node) => hasMotionKeyframes(node.animations));
+      const timeline = wrapper.timelines[0];
+      if (!animated || !timeline) {
+        throw new Error(
+          'Figma가 임시 복제본에 Motion 애니메이션을 옮기지 못했습니다. 애니메이션이 있는 최상위 프레임을 선택했는지 확인해 주세요.',
+        );
+      }
+      const duration = root.timelines[0]?.duration;
+      if (duration && Math.abs(duration - timeline.duration) > 1e-3) {
+        wrapper.setTimelineDuration(timeline.id, duration);
+      }
+      motionPrepared = true;
+    };
+
+    const renderMotionGif = async (top: number, bottom: number): Promise<Uint8Array> => {
+      if (wrapper.removed || clone.removed) {
+        throw new Error('임시 렌더링 노드가 삭제되어 작업을 계속할 수 없습니다.');
+      }
+      if (!motionPrepared) {
+        prepareMotion();
+      }
+      wrapper.resizeWithoutConstraints(frameWidth, bottom - top);
+      clone.x = 0;
+      clone.y = -top;
+
+      let bytes: Uint8Array;
+      try {
+        bytes = await wrapper.exportAsync({
+          format: 'GIF',
+          loopCount: 0,
+          constraint: { type: 'WIDTH', value: expectedWidth },
+        });
+      } catch (err) {
+        throw new Error(
+          `Figma Motion 구간 [${top}, ${bottom})을 GIF로 만들지 못했습니다. ‘GIF 구분 자동 분할’을 끄면 정지 이미지로 내보낼 수 있습니다. (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+      if (!isGifSignature(bytes)) {
+        throw new Error(`Figma Motion 구간 [${top}, ${bottom})의 결과가 GIF 형식이 아닙니다.`);
+      }
+      return bytes;
+    };
+
+    return { renderSegment, renderGifOverlay, renderGifBackground, renderMotionGif, dispose };
   } catch (err) {
     dispose();
     throw err;

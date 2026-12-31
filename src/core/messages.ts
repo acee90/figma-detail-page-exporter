@@ -1,4 +1,5 @@
 import type { GifInspectionResult } from './gif';
+import type { MotionLayer } from './motion';
 import type { FillCropTransform, GifSourceKind, LocalBox, StaticExportFormat } from './planner';
 
 export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
@@ -53,6 +54,9 @@ export interface SelectionReport {
   hasFractionalCanvasOrigin: boolean;
   isRootAxisAligned: boolean;
   fills: AnalyzedImageFill[];
+  /** Layers animated with a Figma Motion timeline. */
+  motionLayers: MotionLayer[];
+  isRootAnimated: boolean;
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
   stale: boolean;
@@ -128,7 +132,7 @@ export type MainToUiMessage =
       currentIndex: number;
       total: number;
       filename: string;
-      stage: 'preparing' | 'rendering' | 'reading-gif';
+      stage: 'preparing' | 'rendering' | 'reading-gif' | 'rendering-motion';
     }
   | {
       type: 'export-item-ready';
