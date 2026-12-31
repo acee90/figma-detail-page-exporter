@@ -4,5 +4,5 @@
     "lib": ["ES2020"],
     "typeRoots": ["./node_modules/@figma"]
   },
-  "include": ["src/core/**/*.ts", "src/main/**/*.ts"]
+  "include": ["src/core/**/*.ts", "src/main/**/*.ts", "tests/main/**/*.ts"]
 }
