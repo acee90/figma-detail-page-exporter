@@ -21,6 +21,22 @@ export function isExportRootNode(node: BaseNode): node is ExportRootNode {
 const activeTempWrappers = new Set<FrameNode>();
 const knownTempNodeIds = new Set<string>();
 
+/**
+ * 레이어를 그리지 않게 하되 자리는 남긴다. visible을 끄면 오토 레이아웃이 빈자리를 메워 뒤 레이어가 밀려온다.
+ * 되돌리는 함수를 돌려준다.
+ */
+export function hideKeepingLayout(node: SceneNode): () => void {
+  // 마스크는 스스로 그려지지 않고, 투명하게 만들면 남겨야 할 형제까지 가린다.
+  if (!('opacity' in node) || ('isMask' in node && node.isMask)) {
+    return () => {};
+  }
+  const prevOpacity = node.opacity;
+  node.opacity = 0;
+  return () => {
+    node.opacity = prevOpacity;
+  };
+}
+
 export interface JpegRenderSession {
   renderSegment(top: number, bottom: number): Promise<Uint8Array>;
   renderGifOverlay(top: number, bottom: number, gifNodeId: string): Promise<Uint8Array>;
@@ -149,6 +165,10 @@ export async function createJpegRenderSession(
     const clone = root.type === 'COMPONENT' ? root.createInstance() : root.clone();
     clone.setPluginData(TEMP_PLUGIN_DATA_KEY, jobId);
     knownTempNodeIds.add(clone.id);
+    // 삭제 이벤트는 내보내기가 끝난 뒤 id만 담겨 도착하므로, 자식까지 기억해야 사용자의 변경과 구분된다.
+    for (const node of clone.findAll()) {
+      knownTempNodeIds.add(node.id);
+    }
     wrapper.appendChild(clone);
     clone.x = 0;
     clone.y = 0;
@@ -297,7 +317,8 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
           restorers.push(() => {
             node.strokes = prevStrokes;
           });
-          node.strokes = [];
+          // 스트로크를 비우면 '레이아웃에 포함'된 두께가 사라져 자식이 움직인다.
+          node.strokes = prevStrokes.map((paint) => ({ ...paint, opacity: 0 }));
         }
         if ('effects' in node) {
           const prevEffects = node.effects;
@@ -309,13 +330,20 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
       };
 
       const hideNode = (node: SceneNode): void => {
-        if ('visible' in node) {
-          const prevVisible = node.visible;
-          restorers.push(() => {
-            node.visible = prevVisible;
-          });
-          node.visible = false;
+        restorers.push(hideKeepingLayout(node));
+      };
+
+      // GIF 아래에 깔린 단색 등은 투명한 부분이나 여백으로 비쳐 보이므로 남긴다.
+      const removeImageFills = (node: SceneNode): void => {
+        if (!('fills' in node) || node.fills === figma.mixed) {
+          hideNode(node);
+          return;
         }
+        const prevFills = node.fills;
+        restorers.push(() => {
+          node.fills = prevFills;
+        });
+        node.fills = prevFills.filter((paint) => paint.type !== 'IMAGE');
       };
 
       const prevWrapperFills = wrapper.fills;
@@ -332,7 +360,11 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
 
           const walkPaintOrder = (node: SceneNode): void => {
             if (node.id === target.id) {
-              hideNode(node);
+              if (mode === 'background') {
+                removeImageFills(node);
+              } else {
+                hideNode(node);
+              }
               seenTarget = true;
               return;
             }

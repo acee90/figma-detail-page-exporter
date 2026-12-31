@@ -1,15 +1,22 @@
 import {
   buildExportPlan,
   buildStoreZipParts,
-  computeResizedGifDimensions,
+  drawRgbaFrame,
   crc32,
+  getActionableWarnings,
+  getExportGuide,
   getVerifiedMaxJpegHeight,
+  buildBugReport,
   inspectGifBytes,
+  PLUGIN_VERSION,
+  readImageDimensions,
+  type BugReportData,
+  type BugReportFailure,
   MAX_ZIP_TOTAL_BYTES,
   padRgbaRows,
   resizeGifBytesAsync,
-  resizeRgbaBilinear,
   sanitizeZipFilename,
+  type AnalysisState,
   type AnalyzedImageFill,
   type ExportJobRequestItem,
   type ExportPlan,
@@ -19,7 +26,6 @@ import {
   type ClippedGif,
   type GifClipMode,
   type GifPlacementInput,
-  type ResizeGifOptions,
   type MainToUiMessage,
   type SelectionReport,
   type StaticExportFormat,
@@ -42,6 +48,9 @@ const maxHeightInput = document.getElementById('max-height-input') as HTMLInputE
 const limitHelper = document.getElementById('limit-helper') as HTMLParagraphElement;
 
 const manualFillsSection = document.getElementById('manual-fills-section') as HTMLDivElement;
+const fillsToggleBtn = document.getElementById('fills-toggle-btn') as HTMLButtonElement;
+const fillsChevron = document.getElementById('fills-chevron') as unknown as SVGSVGElement;
+const fillsContent = document.getElementById('fills-content') as HTMLDivElement;
 const fillsCount = document.getElementById('fills-count') as HTMLSpanElement;
 const fillsList = document.getElementById('fills-list') as HTMLUListElement;
 
@@ -50,6 +59,12 @@ const saveDebugBtn = document.getElementById('save-debug-btn') as HTMLButtonElem
 const debugStatus = document.getElementById('debug-status') as HTMLDivElement;
 
 const exportBtn = document.getElementById('export-btn') as HTMLButtonElement;
+const exportSpinner = document.getElementById('export-spinner') as HTMLSpanElement;
+const exportLabel = document.getElementById('export-label') as HTMLSpanElement;
+const exportGuide = document.getElementById('export-guide') as HTMLDivElement;
+const exportGuideText = document.getElementById('export-guide-text') as HTMLSpanElement;
+const guideReanalyzeBtn = document.getElementById('guide-reanalyze-btn') as HTMLButtonElement;
+const srStatus = document.getElementById('sr-status') as HTMLSpanElement;
 const progressBox = document.getElementById('progress-box') as HTMLDivElement;
 const progressLabel = document.getElementById('progress-label') as HTMLSpanElement;
 const progressCount = document.getElementById('progress-count') as HTMLSpanElement;
@@ -60,21 +75,14 @@ const downloadRow = document.getElementById('download-row') as HTMLDivElement;
 const downloadZipBtn = document.getElementById('download-zip-btn') as HTMLButtonElement;
 const resetExportBtn = document.getElementById('reset-export-btn') as HTMLButtonElement;
 
-const selectionHint = document.getElementById('selection-hint') as HTMLParagraphElement;
-const staleWarning = document.getElementById('stale-warning') as HTMLDivElement;
 const exportStatus = document.getElementById('export-status') as HTMLDivElement;
 
 const issuesBox = document.getElementById('issues-box') as HTMLElement;
 const issuesList = document.getElementById('issues-list') as HTMLUListElement;
 const reportBar = document.getElementById('report-bar') as HTMLDivElement;
-const copyReportBtn = document.getElementById('copy-report-btn') as HTMLButtonElement;
-
-const warningsSection = document.getElementById('warnings-section') as HTMLElement;
-const warningsToggleBtn = document.getElementById('warnings-toggle-btn') as HTMLButtonElement;
-const warningsChevron = document.getElementById('warnings-chevron') as unknown as SVGSVGElement;
-const warningsCount = document.getElementById('warnings-count') as HTMLSpanElement;
-const warningsContent = document.getElementById('warnings-content') as HTMLDivElement;
-const warningsList = document.getElementById('warnings-list') as HTMLUListElement;
+const saveReportBtn = document.getElementById('save-report-btn') as HTMLButtonElement;
+const reportStatus = document.getElementById('report-status') as HTMLParagraphElement;
+const reportNote = document.getElementById('report-note') as HTMLInputElement;
 
 const previewSection = document.getElementById('preview-section') as HTMLElement;
 const previewToggleBtn = document.getElementById('preview-toggle-btn') as HTMLButtonElement;
@@ -108,6 +116,7 @@ type ExportUiPhase = 'idle' | 'review' | 'preparing' | 'ready-to-download';
 const MAX_DEBUG_LOGS = 50;
 const PLUGIN_WIDTH = 300;
 
+let analysisState: AnalysisState = 'loading';
 let currentReport: SelectionReport | null = null;
 let currentPlan: ExportPlan | null = null;
 let uiPhase: ExportUiPhase = 'idle';
@@ -122,12 +131,16 @@ let pendingManualTargetKey: string | null = null;
 let activeDebugBlobUrl: string | null = null;
 let settingsOpen = false;
 let previewOpen = false;
-let warningsOpen = false;
+let manualFillsOpen = false;
 let lastRequestedHeight = 0;
 
 const manualMatches = new Map<string, ManualGifMatch>();
 const gifClipModes = new Map<string, GifClipMode>();
 const debugLogs: DebugLogEntry[] = [];
+let lastFailure: BugReportFailure | null = null;
+let lastProgress: BugReportFailure['progress'];
+let lastExport: BugReportData['lastExport'] = null;
+let figmaEnv: { editorType?: string; apiVersion?: string } = {};
 
 function recordDebugLog(event: string, detail?: unknown): void {
   debugLogs.push({
@@ -183,10 +196,10 @@ function createCanvasFrameResizer(): FrameResizerFn {
   const dstCtx = dstCanvas.getContext('2d');
 
   if (!srcCtx || !dstCtx) {
-    return resizeRgbaBilinear;
+    return drawRgbaFrame;
   }
 
-  return (srcRgba, srcW, srcH, dstW, dstH) => {
+  return (srcRgba, srcW, srcH, dstW, dstH, matrix) => {
     if (srcCanvas.width !== srcW || srcCanvas.height !== srcH) {
       srcCanvas.width = srcW;
       srcCanvas.height = srcH;
@@ -203,7 +216,10 @@ function createCanvasFrameResizer(): FrameResizerFn {
     dstCtx.imageSmoothingEnabled = true;
     dstCtx.imageSmoothingQuality = 'high';
     dstCtx.clearRect(0, 0, dstW, dstH);
-    dstCtx.drawImage(srcCanvas, 0, 0, srcW, srcH, 0, 0, dstW, dstH);
+    const [a, b, c, d, e, f] = matrix ?? [dstW, 0, 0, dstH, 0, 0];
+    dstCtx.setTransform(a / srcW, b / srcW, c / srcH, d / srcH, e, f);
+    dstCtx.drawImage(srcCanvas, 0, 0);
+    dstCtx.setTransform(1, 0, 0, 1, 0, 0);
 
     return dstCtx.getImageData(0, 0, dstW, dstH).data;
   };
@@ -215,63 +231,94 @@ function yieldFrame(): Promise<void> {
 
 async function decodePngToRgba(
   pngBytes: Uint8Array,
+  width: number,
+  height: number,
 ): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
   const blob = new Blob([pngBytes as unknown as BlobPart], { type: 'image/png' });
   const bitmap = await createImageBitmap(blob);
   try {
     const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
+    // Figma 렌더 크기는 반올림으로 1px 다를 수 있어 GIF 출력 크기에 맞춘다.
+    canvas.width = width;
+    canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       throw new Error('2D 캔버스 컨텍스트를 생성하지 못했습니다.');
     }
-    ctx.drawImage(bitmap, 0, 0);
-    const imgData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const imgData = ctx.getImageData(0, 0, width, height);
     return {
       rgba: imgData.data,
-      width: bitmap.width,
-      height: bitmap.height,
+      width,
+      height,
     };
   } finally {
     bitmap.close();
   }
 }
 
-function buildCompactReportText(): string {
-  const lines: string[] = [
-    '[Figma Export+ 오류 리포트]',
-    `시각: ${new Date().toISOString()}`,
-    `프레임: ${currentReport?.frameName ?? '-'} (${formatNum(currentReport?.frameWidth ?? 0)}×${formatNum(currentReport?.frameHeight ?? 0)} px)`,
-    `설정: ${readScaleOption()}x / ${readStaticFormatOption()} / GIF분할=${splitGifsCheckbox.checked ? 'ON' : 'OFF'}`,
-  ];
+function recordFailure(message: string, stack?: string): void {
+  lastFailure = {
+    time: new Date().toISOString(),
+    message,
+    ...(stack ? { stack } : {}),
+    ...(lastProgress ? { progress: lastProgress } : {}),
+  };
+  recordDebugLog('failure', { message });
+}
 
-  if (exportNotice && exportNotice.tone === 'err') {
-    lines.push(`실행 오류: ${exportNotice.text}`);
-  }
+function errorStack(err: unknown): string | undefined {
+  return err instanceof Error ? err.stack : undefined;
+}
 
-  const errors = currentPlan?.errors ?? [];
-  if (errors.length > 0) {
-    lines.push(`차단 에러 (${errors.length}건):`);
-    for (const err of errors.slice(0, 10)) {
-      lines.push(`- [${err.code}] ${err.message}`);
-    }
-  }
+function collectManualSummary() {
+  return Array.from(manualMatches.values()).map((m) => ({
+    sourceKey: m.sourceKey,
+    imageHash: m.imageHash,
+    fileName: m.fileName,
+    byteLength: m.bytes.byteLength,
+    confirmed: m.confirmed,
+    inspection: m.inspection,
+  }));
+}
 
-  const warnings = currentPlan?.warnings ?? [];
-  if (warnings.length > 0) {
-    lines.push(`참고 안내: ${warnings.length}건`);
-  }
+function collectOptions() {
+  return {
+    scale: readScaleOption(),
+    staticFormat: readStaticFormatOption(),
+    splitGifs: splitGifsCheckbox.checked,
+    maxStaticHeightEnabled: maxHeightEnabled.checked,
+    maxStaticHeightValue: readMaxStaticHeightOption(),
+  };
+}
 
-  const recent = debugLogs.slice(-5);
-  if (recent.length > 0) {
-    lines.push('최근 로그:');
-    for (const log of recent) {
-      lines.push(`- ${log.time} ${log.event}${log.detail ? ` ${JSON.stringify(log.detail)}` : ''}`);
-    }
-  }
+function buildReportText(): string {
+  return buildBugReport({
+    note: reportNote.value,
+    environment: { ...figmaEnv, userAgent: navigator.userAgent, uiPhase },
+    options: collectOptions(),
+    failure: lastFailure,
+    selection: currentReport,
+    plan: currentPlan,
+    lastExport,
+    manualMatches: collectManualSummary(),
+    logs: debugLogs,
+  });
+}
 
-  return lines.join('\n');
+function saveBugReport(): void {
+  const url = URL.createObjectURL(new Blob([buildReportText()], { type: 'application/json' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  // 파일을 다른 사람에게 보내므로 프레임 이름을 파일명에 넣지 않는다.
+  anchor.download = `export-plus-report-${new Date().toISOString().slice(0, 19).replace(/\D/g, '')}.json`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+
+  reportStatus.textContent = '플러그인 페이지의 지원 연락처로 보내 주세요.';
+  requestAutoResize();
 }
 
 function showDebugNotice(tone: 'ok' | 'warn' | 'err', text: string): void {
@@ -282,29 +329,16 @@ function showDebugNotice(tone: 'ok' | 'warn' | 'err', text: string): void {
 }
 
 function buildDebugSnapshotJson(): string {
-  const manualSummary = Array.from(manualMatches.values()).map((m) => ({
-    sourceKey: m.sourceKey,
-    imageHash: m.imageHash,
-    fileName: m.fileName,
-    byteLength: m.bytes.byteLength,
-    confirmed: m.confirmed,
-    inspection: m.inspection,
-  }));
-
   const payload = {
     exportedAt: new Date().toISOString(),
-    pluginVersion: '0.2.0',
+    pluginVersion: PLUGIN_VERSION,
+    environment: { ...figmaEnv, userAgent: navigator.userAgent },
+    failure: lastFailure,
     uiPhase,
-    options: {
-      scale: readScaleOption(),
-      staticFormat: readStaticFormatOption(),
-      splitGifs: splitGifsCheckbox.checked,
-      maxStaticHeightEnabled: maxHeightEnabled.checked,
-      maxStaticHeightValue: readMaxStaticHeightOption(),
-    },
+    options: collectOptions(),
     selectionReport: currentReport,
     exportPlan: currentPlan,
-    manualMatches: manualSummary,
+    manualMatches: collectManualSummary(),
     recentLogs: debugLogs,
   };
 
@@ -346,7 +380,10 @@ function revokeReadyZip(): void {
   activeJobPlan = null;
 }
 
-function resetExportState(notice: { tone: 'ok' | 'warn' | 'err'; text: string } | null = null): void {
+function resetExportState(notice: { tone: 'ok' | 'warn' | 'err'; text: string } | null = null, stack?: string): void {
+  if (notice?.tone === 'err') {
+    recordFailure(notice.text, stack);
+  }
   revokeReadyZip();
   activeJobId = null;
   exportNotice = notice;
@@ -378,19 +415,6 @@ function pruneInvalidManualMatches(report: SelectionReport): void {
       manualMatches.delete(key);
     }
   }
-}
-
-function croppedGifHeight(gifFrameHeight: number, scale: number): number {
-  return Math.max(1, Math.round(gifFrameHeight * scale));
-}
-
-function getGifCropOptions(
-  item: ExportPlan['items'][number] | undefined,
-  scale: number,
-): Pick<ResizeGifOptions, 'sourceCrop' | 'targetHeight'> {
-  return item?.kind === 'gif' && item.sourceCrop
-    ? { sourceCrop: item.sourceCrop, targetHeight: croppedGifHeight(item.gifFrameHeight, scale) }
-    : {};
 }
 
 function computePlanForCurrentReport(): ExportPlan | null {
@@ -439,11 +463,11 @@ function computePlanForCurrentReport(): ExportPlan | null {
       hasUnsupportedBlendOrOpacity: fill.hasUnsupportedBlendOrOpacity,
       hasMaskIssue: fill.hasMaskIssue,
       visibleBox: fill.visibleBox,
-      cropTransform: fill.cropTransform,
       clipMode: gifClipModes.get(fill.sourceKey) ?? 'visible',
       hasMultipleImageFills: fill.hasMultipleImageFills,
       hasVisibleFillAboveGif: fill.hasVisibleFillAboveGif,
       scaleMode: fill.scaleMode,
+      imageTransform: fill.imageTransform,
       hasImageRotationOrFilters: fill.hasImageRotationOrFilters,
       hasUnsupportedImageStroke: fill.hasUnsupportedImageStroke,
       occludingLayerNames: fill.occludingLayerNames,
@@ -462,6 +486,7 @@ function computePlanForCurrentReport(): ExportPlan | null {
     isRootAnimated: report.isRootAnimated,
     unsupportedImageStrokeNodes: report.unsupportedImageStrokeNodes,
     maxStaticHeight: readMaxStaticHeightOption(),
+    cutGuides: report.cutGuides,
     unconfirmedManualSourceKeys,
     scale: readScaleOption(),
     staticFormat: readStaticFormatOption(),
@@ -499,13 +524,11 @@ function renderPlanRow(item: ExportPlanItem, plan: ExportPlan): HTMLLIElement {
   meta.className = 'plan-meta';
 
   if (item.kind === 'gif') {
-    const resized = item.sourceCrop
-      ? { width: plan.outputWidth, height: croppedGifHeight(item.gifFrameHeight, plan.scale) }
-      : computeResizedGifDimensions(item.gifWidth, item.gifHeight, plan.outputWidth);
+    const outText = `${formatNum(plan.outputWidth)}×${formatNum(item.outputHeight)} px`;
     const dimText =
-      item.sourceCrop || item.gifWidth !== plan.outputWidth
-        ? `${formatNum(item.gifWidth)}×${formatNum(item.gifHeight)} → ${formatNum(resized.width)}×${formatNum(resized.height)} px`
-        : `${formatNum(resized.width)}×${formatNum(resized.height)} px`;
+      item.gifWidth !== plan.outputWidth || item.gifHeight !== item.outputHeight
+        ? `${formatNum(item.gifWidth)}×${formatNum(item.gifHeight)} → ${outText}`
+        : outText;
     meta.textContent = `${dimText} · ${item.nodeName}`;
   } else {
     const outW = plan.outputWidth;
@@ -657,6 +680,35 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
   return li;
 }
 
+function renderExportButton(): void {
+  const isLoading = analysisState === 'loading';
+  const isPreparing = uiPhase === 'preparing';
+  const isReady = uiPhase === 'ready-to-download';
+  const guide = getExportGuide(analysisState, currentReport, currentPlan);
+  const showButton = !isPreparing && !isReady;
+  const frameName = currentReport?.status === 'ok' ? currentReport.frameName : null;
+
+  appEl.setAttribute('aria-busy', String(isLoading));
+  exportBtn.classList.toggle('hidden', !showButton);
+  exportBtn.classList.toggle('is-loading', isLoading);
+  exportBtn.disabled = !showButton || isLoading || guide !== null;
+  exportSpinner.classList.toggle('hidden', !isLoading);
+  exportLabel.textContent = isLoading
+    ? '프레임 분석 중…'
+    : frameName
+      ? `Export ${frameName}`
+      : 'Export';
+
+  exportGuide.classList.toggle('hidden', !showButton || !guide);
+  exportGuideText.textContent = guide?.message ?? '';
+  guideReanalyzeBtn.classList.toggle('hidden', !guide?.canReanalyze);
+
+  const announcement = !showButton ? '' : isLoading ? '프레임 분석 중' : (guide?.message ?? '');
+  if (srStatus.textContent !== announcement) {
+    srStatus.textContent = announcement;
+  }
+}
+
 function renderAll(): void {
   const report = currentReport;
   const isPreparing = uiPhase === 'preparing';
@@ -678,19 +730,18 @@ function renderAll(): void {
 
   if (!report || report.status !== 'ok') {
     currentPlan = null;
-    exportBtn.classList.remove('hidden');
-    exportBtn.disabled = true;
-    exportBtn.textContent = 'Export';
+    renderExportButton();
     progressBox.classList.add('hidden');
     downloadRow.classList.add('hidden');
 
-    selectionHint.classList.remove('hidden');
-    selectionHint.textContent = report?.message ?? '상세페이지 프레임을 하나 선택하세요.';
-    staleWarning.classList.add('hidden');
-    exportStatus.classList.add('hidden');
+    exportStatus.classList.toggle('hidden', exportNotice?.tone !== 'err');
+    if (exportNotice?.tone === 'err') {
+      exportStatus.className = 'notice notice-err';
+      exportStatus.textContent = exportNotice.text;
+    }
     issuesBox.classList.add('hidden');
-    reportBar.classList.add('hidden');
-    warningsSection.classList.add('hidden');
+    clippedSection.classList.add('hidden');
+    reportBar.classList.toggle('hidden', !lastFailure);
     previewSection.classList.add('hidden');
     manualFillsSection.classList.add('hidden');
     limitHelper.textContent = '';
@@ -699,32 +750,24 @@ function renderAll(): void {
   }
 
   currentPlan = computePlanForCurrentReport();
-  selectionHint.classList.add('hidden');
 
   const verifiedLimit = getVerifiedMaxJpegHeight(report.frameWidth ?? 0, readScaleOption());
   if (verifiedLimit > 0) {
-    limitHelper.textContent = maxHeightEnabled.checked
-      ? `정적 구간을 입력 높이 단위로 분할합니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
+    const requested = readMaxStaticHeightOption();
+    limitHelper.textContent = requested !== null
+      ? requested > verifiedLimit
+        ? `한 장은 최대 ${verifiedLimit.toLocaleString('en-US')} px까지 가능해 그 안에서 나눕니다.`
+        : `입력 높이를 넘지 않게 섹션 경계에서 나눕니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
       : `필요할 때만 켜세요 (현재 폭 자동 상한 ${verifiedLimit.toLocaleString('en-US')} px).`;
   } else {
     limitHelper.textContent = '선택한 배율의 출력 폭이 최대 한도(16,000 px)를 초과합니다.';
   }
 
-  if (report.stale) {
-    staleWarning.classList.remove('hidden');
-    staleWarning.textContent = '레이어가 변경되었습니다. 우측 상단 새로고침(↻)을 누른 뒤 내보내세요.';
-  } else {
-    staleWarning.classList.add('hidden');
-  }
-
   // Primary Export button / Progress / Download state
-  exportBtn.classList.toggle('hidden', isPreparing || isReady);
+  renderExportButton();
   progressBox.classList.toggle('hidden', !isPreparing);
   downloadRow.classList.toggle('hidden', !isReady);
 
-  const frameLabel = report.frameName ?? 'Frame';
-  exportBtn.textContent = `Export ${frameLabel}`;
-  exportBtn.disabled = isPreparing || report.stale || !currentPlan || !currentPlan.canExport;
   downloadZipBtn.textContent = `Download ${readyZipFilename}`;
 
   if (exportNotice) {
@@ -735,13 +778,12 @@ function renderAll(): void {
     exportStatus.classList.add('hidden');
   }
 
-  // Blocking errors (always visible) & Warnings (1-depth collapsible)
-  const errors = currentPlan?.errors ?? [];
-  const importantWarnings = (currentPlan?.warnings ?? []).filter(
-    (w) => w.code !== 'gif-size-mismatch' && w.code !== 'gif-clipped-vertically',
-  );
+  // 사용자가 할 일이 있는 항목만 보여준다. 내보내기를 막는 오류가 먼저다.
+  const issues = currentPlan
+    ? [...currentPlan.errors, ...getActionableWarnings(currentPlan)]
+    : [];
 
-  const renderIssueItem = (issue: (typeof errors)[number]): HTMLLIElement => {
+  const renderIssueItem = (issue: (typeof issues)[number]): HTMLLIElement => {
     const li = document.createElement('li');
     li.className = `issue-item ${issue.severity === 'error' ? 'issue-err' : 'issue-warn'}`;
 
@@ -780,36 +822,23 @@ function renderAll(): void {
     return li;
   };
 
-  if (errors.length > 0) {
+  if (issues.length > 0) {
     issuesBox.classList.remove('hidden');
     issuesList.replaceChildren();
-    for (const issue of errors) {
+    for (const issue of issues) {
       issuesList.appendChild(renderIssueItem(issue));
     }
   } else {
     issuesBox.classList.add('hidden');
   }
 
-  const hasErrorBanner = errors.length > 0 || exportNotice?.tone === 'err';
-  reportBar.classList.toggle('hidden', !hasErrorBanner);
-
   const clippedGifs = currentPlan?.clippedGifs ?? [];
   clippedSection.classList.toggle('hidden', clippedGifs.length === 0);
   clippedList.replaceChildren(...clippedGifs.map(renderClippedGif));
 
-  if (importantWarnings.length > 0) {
-    warningsSection.classList.remove('hidden');
-    warningsCount.textContent = `${importantWarnings.length}건`;
-    warningsToggleBtn.setAttribute('aria-expanded', String(warningsOpen));
-    warningsChevron.classList.toggle('is-open', warningsOpen);
-    warningsContent.classList.toggle('hidden', !warningsOpen);
-    warningsList.replaceChildren();
-    for (const warn of importantWarnings) {
-      warningsList.appendChild(renderIssueItem(warn));
-    }
-  } else {
-    warningsSection.classList.add('hidden');
-  }
+  // 오류 없이 끝나도 잘못 잘릴 수 있으므로 항상 제보할 수 있게 한다.
+  reportBar.classList.remove('hidden');
+
 
   // "> Preview" disclosure section
   previewSection.classList.remove('hidden');
@@ -835,6 +864,9 @@ function renderAll(): void {
   // Manual fills inside settings panel
   if (report.fills.length > 0) {
     manualFillsSection.classList.remove('hidden');
+    fillsToggleBtn.setAttribute('aria-expanded', String(manualFillsOpen));
+    fillsChevron.classList.toggle('is-open', manualFillsOpen);
+    fillsContent.classList.toggle('hidden', !manualFillsOpen);
     fillsCount.textContent = String(report.fills.length);
     fillsList.replaceChildren();
     for (const fill of report.fills) {
@@ -868,6 +900,9 @@ async function startExportJob(): Promise<void> {
   readyZipFilename = plan.zipFilename;
   uiPhase = 'preparing';
   exportNotice = null;
+  lastFailure = null;
+  lastProgress = undefined;
+  lastExport = null;
   recordDebugLog('export-start', {
     jobId,
     itemCount: plan.items.length,
@@ -899,17 +934,18 @@ async function startExportJob(): Promise<void> {
         return;
       }
 
-      if (item.hasOverlay || item.hasTransparency) {
+      if (item.hasOverlay || item.needsBackground) {
         // Main thread will render overlay/background PNGs and send export-item-ready.
         continue;
       }
 
       try {
         const resized = await resizeGifBytesAsync(manual.bytes, plan.outputWidth, {
-          ...getGifCropOptions(item, plan.scale),
+          targetHeight: item.outputHeight,
+          imageMatrix: item.imageMatrix,
           resizeFrame: frameResizer,
           onProgress: async (frameIdx, totalFrames) => {
-            progressLabel.textContent = `GIF 너비 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
+            progressLabel.textContent = `GIF 크기 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
             await yieldFrame();
           },
         });
@@ -934,7 +970,7 @@ async function startExportJob(): Promise<void> {
         resetExportState({
           tone: 'err',
           text: `GIF 리사이즈 오류(${item.filename}): ${err instanceof Error ? err.message : String(err)}`,
-        });
+        }, errorStack(err));
         renderAll();
         return;
       }
@@ -968,7 +1004,7 @@ async function startExportJob(): Promise<void> {
           top: item.top,
           bottom: item.bottom,
           hasOverlay: item.hasOverlay,
-          hasTransparency: item.hasTransparency,
+          needsBackground: item.needsBackground,
         },
   );
 
@@ -1000,9 +1036,12 @@ async function handleExportItemReady(
   if (msg.kind === 'gif') {
     try {
       const planItem = plan.items.find((it) => it.index === msg.index);
+      if (!planItem || planItem.kind !== 'gif') {
+        throw new Error(`분할 목록에서 ${msg.filename}을 찾을 수 없습니다.`);
+      }
       let sourceGifBytes = msg.bytes;
       if (sourceGifBytes.byteLength === 0) {
-        if (planItem && planItem.kind === 'gif' && planItem.sourceKind === 'manual') {
+        if (planItem.sourceKind === 'manual') {
           const manual = manualMatches.get(planItem.sourceKey);
           if (!manual) {
             throw new Error(`직접 지정된 GIF(${msg.filename}) 데이터를 찾을 수 없습니다.`);
@@ -1011,24 +1050,29 @@ async function handleExportItemReady(
         }
       }
 
-      const overlayDecoded = msg.overlayPng ? await decodePngToRgba(msg.overlayPng) : null;
-      const bgDecoded = msg.backgroundPng ? await decodePngToRgba(msg.backgroundPng) : null;
+      const outH = planItem.outputHeight;
+      const sliceH = Math.max(1, Math.round(planItem.height * plan.scale));
+      const overlayDecoded = msg.overlayPng
+        ? await decodePngToRgba(msg.overlayPng, plan.outputWidth, sliceH)
+        : null;
+      const bgDecoded = msg.backgroundPng
+        ? await decodePngToRgba(msg.backgroundPng, plan.outputWidth, sliceH)
+        : null;
 
-      const cropOptions = getGifCropOptions(planItem, plan.scale);
-      // The PNGs cover only the visible slice; line them up when the whole clipped GIF is exported.
-      if (planItem?.kind === 'gif' && planItem.gifFrameHeight > planItem.height && cropOptions.targetHeight) {
-        const offsetY = Math.round(planItem.sliceOffsetY * plan.scale);
+      // PNG는 보이는 구간만 담는다. 잘린 GIF를 전체로 내보낼 때는 제자리에 맞춘다.
+      if (outH > sliceH) {
         for (const [png, fillByte] of [[overlayDecoded, 0], [bgDecoded, 255]] as const) {
           if (png) {
-            png.rgba = padRgbaRows(png.rgba, png.width, cropOptions.targetHeight, offsetY, fillByte);
-            png.height = cropOptions.targetHeight;
+            png.rgba = padRgbaRows(png.rgba, png.width, outH, planItem.sliceOffsetY, fillByte);
+            png.height = outH;
           }
         }
       }
 
       const frameResizer = createCanvasFrameResizer();
       const resized = await resizeGifBytesAsync(sourceGifBytes, plan.outputWidth, {
-        ...cropOptions,
+        targetHeight: outH,
+        imageMatrix: planItem.imageMatrix,
         resizeFrame: frameResizer,
         backgroundRgba: bgDecoded?.rgba,
         overlayRgba: overlayDecoded?.rgba,
@@ -1036,7 +1080,7 @@ async function handleExportItemReady(
         overlayHeight: overlayDecoded?.height,
         onProgress: async (frameIdx, totalFrames) => {
           if (activeJobId !== jobId) return;
-          const verb = overlayDecoded || bgDecoded ? 'GIF 합성·리사이즈' : 'GIF 너비 맞춤';
+          const verb = overlayDecoded || bgDecoded ? 'GIF 합성·리사이즈' : 'GIF 크기 맞춤';
           progressLabel.textContent = `${verb}: ${msg.filename} (${frameIdx}/${totalFrames})`;
           await yieldFrame();
         },
@@ -1058,8 +1102,8 @@ async function handleExportItemReady(
       cancelExportBtn.disabled = false;
       resetExportState({
         tone: 'err',
-        text: `GIF 너비 맞춤 실패(${msg.filename}): ${err instanceof Error ? err.message : String(err)}`,
-      });
+        text: `GIF 크기 맞춤 실패(${msg.filename}): ${err instanceof Error ? err.message : String(err)}`,
+      }, errorStack(err));
       renderAll();
       return;
     }
@@ -1095,11 +1139,16 @@ async function handleExportItemReady(
 }
 
 // Event Listeners
-reanalyzeBtn.addEventListener('click', () => {
+function requestReanalysis(): void {
   if (uiPhase === 'preparing') return;
   resetExportState();
+  analysisState = 'loading';
+  renderAll();
   postToMain({ type: 'analyze-selection' });
-});
+}
+
+reanalyzeBtn.addEventListener('click', requestReanalysis);
+guideReanalyzeBtn.addEventListener('click', requestReanalysis);
 
 moreSettingsBtn.addEventListener('click', () => {
   settingsOpen = !settingsOpen;
@@ -1111,8 +1160,8 @@ previewToggleBtn.addEventListener('click', () => {
   renderAll();
 });
 
-warningsToggleBtn.addEventListener('click', () => {
-  warningsOpen = !warningsOpen;
+fillsToggleBtn.addEventListener('click', () => {
+  manualFillsOpen = !manualFillsOpen;
   renderAll();
 });
 
@@ -1131,12 +1180,21 @@ splitGifsCheckbox.addEventListener('change', () => {
   renderAll();
 });
 
+function saveSettings(): void {
+  postToMain({
+    type: 'save-settings',
+    settings: { maxHeightEnabled: maxHeightEnabled.checked, maxHeight: maxHeightInput.value },
+  });
+}
+
 maxHeightEnabled.addEventListener('change', () => {
+  saveSettings();
   if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
 
 maxHeightInput.addEventListener('input', () => {
+  saveSettings();
   if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
@@ -1162,14 +1220,19 @@ resetExportBtn.addEventListener('click', () => {
   renderAll();
 });
 
-copyReportBtn.addEventListener('click', async () => {
-  const text = buildCompactReportText();
-  const ok = await copyTextToClipboard(text);
-  const prev = copyReportBtn.textContent;
-  copyReportBtn.textContent = ok ? '복사됨 ✓' : '복사 실패';
-  setTimeout(() => {
-    copyReportBtn.textContent = prev || '리포트 복사';
-  }, 2000);
+saveReportBtn.addEventListener('click', saveBugReport);
+
+window.addEventListener('error', (event) => {
+  // ResizeObserver 루프 경고는 동작에 영향이 없다.
+  if (event.message.includes('ResizeObserver')) return;
+  recordFailure(event.message, errorStack(event.error));
+  reportBar.classList.remove('hidden');
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  const reason: unknown = event.reason;
+  recordFailure(reason instanceof Error ? reason.message : String(reason), errorStack(reason));
+  reportBar.classList.remove('hidden');
 });
 
 copyDebugBtn.addEventListener('click', async () => {
@@ -1238,7 +1301,9 @@ manualGifFileInput.addEventListener('change', async () => {
     confirmed: false,
   });
 
+  // 고른 파일의 ‘적용 확인’이 바로 보이도록 펼친다.
   settingsOpen = true;
+  manualFillsOpen = true;
   if (uiPhase === 'ready-to-download') {
     resetExportState();
   }
@@ -1265,7 +1330,23 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (!msg) return;
 
   switch (msg.type) {
+    case 'settings-loaded':
+      maxHeightEnabled.checked = msg.settings.maxHeightEnabled;
+      maxHeightInput.value = msg.settings.maxHeight;
+      renderAll();
+      break;
+
+    case 'analysis-started':
+      analysisState = 'loading';
+      renderAll();
+      break;
+
     case 'selection-report':
+      analysisState = 'done';
+      if (msg.report.frameId !== currentReport?.frameId) {
+        lastExport = null;
+        lastFailure = null;
+      }
       currentReport = msg.report;
       recordDebugLog('selection-report', {
         status: msg.report.status,
@@ -1287,9 +1368,7 @@ window.addEventListener('message', (event: MessageEvent) => {
       if (currentReport && currentReport.frameId === msg.frameId) {
         currentReport = { ...currentReport, stale: true };
         if (uiPhase === 'ready-to-download') {
-          resetExportState({ tone: 'warn', text: msg.reason });
-        } else {
-          exportNotice = { tone: 'warn', text: msg.reason };
+          resetExportState();
         }
         renderAll();
       }
@@ -1297,6 +1376,7 @@ window.addEventListener('message', (event: MessageEvent) => {
 
     case 'export-progress': {
       if (msg.jobId !== activeJobId || !activeJobPlan) return;
+      lastProgress = { stage: msg.stage, filename: msg.filename, index: msg.currentIndex, total: msg.total };
       const total = Math.max(1, msg.total);
       const pct = Math.min(100, Math.round((msg.currentIndex / total) * 100));
       const stageText =
@@ -1341,6 +1421,14 @@ window.addEventListener('message', (event: MessageEvent) => {
         const blob = new Blob(parts as unknown as BlobPart[], { type: 'application/zip' });
         readyZipFilename = plan.zipFilename;
         readyZipUrl = URL.createObjectURL(blob);
+        lastExport = {
+          plan,
+          files: orderedEntries.map((entry) => ({
+            filename: entry.name,
+            ...(readImageDimensions(entry.data) ?? { width: null, height: null }),
+            bytes: entry.data.byteLength,
+          })),
+        };
         activeJobId = null;
         activeJobPlan = null;
         cancelExportBtn.disabled = false;
@@ -1362,7 +1450,7 @@ window.addEventListener('message', (event: MessageEvent) => {
         resetExportState({
           tone: 'err',
           text: `ZIP 조립 오류: ${err instanceof Error ? err.message : String(err)}`,
-        });
+        }, errorStack(err));
         renderAll();
       }
       break;
@@ -1389,16 +1477,23 @@ window.addEventListener('message', (event: MessageEvent) => {
         stale: msg.stale,
       });
       const prefix = msg.filename ? `[${msg.filename}] ` : '';
-      resetExportState({ tone: 'err', text: `${prefix}${msg.message}` });
+      resetExportState({ tone: 'err', text: `${prefix}${msg.message}` }, msg.stack);
       renderAll();
       break;
     }
 
+    case 'env-info':
+      figmaEnv = { editorType: msg.editorType, apiVersion: msg.apiVersion };
+      break;
+
     case 'error':
-      recordDebugLog('main-error', msg.message);
-      showDebugNotice('err', `오류: ${msg.message}`);
+      if (analysisState === 'loading') analysisState = 'failed';
+      recordFailure(msg.message, msg.stack);
+      exportNotice = { tone: 'err', text: `오류: ${msg.message}` };
+      renderAll();
       break;
   }
 });
 
+renderAll();
 postToMain({ type: 'ready' });

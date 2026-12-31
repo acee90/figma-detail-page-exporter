@@ -1,5 +1,5 @@
 import { inspectGifBytes } from './gif';
-import type { GifSourceCrop } from './planner';
+import type { ImageMatrix } from './imagePlacement';
 
 export interface DecodedGifFrame {
   rgba: Uint8ClampedArray;
@@ -19,12 +19,13 @@ export type FrameResizerFn = (
   srcHeight: number,
   dstWidth: number,
   dstHeight: number,
+  matrix?: ImageMatrix | null,
 ) => Uint8ClampedArray;
 
 export interface ResizeGifOptions {
   targetHeight?: number;
-  /** Region of the source to export. Areas outside the image are transparent. */
-  sourceCrop?: GifSourceCrop;
+  /** 이미지를 출력 영역의 어디에 그릴지. 없으면 전체를 채운다. */
+  imageMatrix?: ImageMatrix | null;
   resizeFrame?: FrameResizerFn;
   forceReencode?: boolean;
   backgroundRgba?: Uint8ClampedArray;
@@ -903,6 +904,44 @@ function writeGifFrame(
 }
 
 /**
+ * matrix 위치에 이미지를 그린다. 이미지 밖은 투명하게 남긴다(캔버스를 쓸 수 없을 때의 대체 경로).
+ */
+export function drawRgbaFrame(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  matrix?: ImageMatrix | null,
+): Uint8ClampedArray {
+  if (!matrix) {
+    return resizeRgbaBilinear(src, srcW, srcH, dstW, dstH);
+  }
+  const [a, b, c, d, e, f] = matrix;
+  const drawnW = Math.max(1, Math.round(Math.hypot(a, b)));
+  const drawnH = Math.max(1, Math.round(Math.hypot(c, d)));
+  const scaled = resizeRgbaBilinear(src, srcW, srcH, drawnW, drawnH);
+  const det = a * d - b * c;
+  const dst = new Uint8ClampedArray(dstW * dstH * 4);
+  for (let y = 0; y < dstH; y += 1) {
+    for (let x = 0; x < dstW; x += 1) {
+      const px = x + 0.5 - e;
+      const py = y + 0.5 - f;
+      const u = (d * px - c * py) / det;
+      const v = (a * py - b * px) / det;
+      if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+      const sp = (Math.floor(v * drawnH) * drawnW + Math.floor(u * drawnW)) * 4;
+      const dp = (y * dstW + x) * 4;
+      dst[dp] = scaled[sp] ?? 0;
+      dst[dp + 1] = scaled[sp + 1] ?? 0;
+      dst[dp + 2] = scaled[sp + 2] ?? 0;
+      dst[dp + 3] = scaled[sp + 3] ?? 0;
+    }
+  }
+  return dst;
+}
+
+/**
  * Computes the proportional resized height for a GIF given a target width.
  */
 export function computeResizedGifDimensions(
@@ -1013,27 +1052,6 @@ export function padRgbaRows(
   return out;
 }
 
-function cropRgba(
-  src: Uint8ClampedArray,
-  srcWidth: number,
-  srcHeight: number,
-  crop: GifSourceCrop,
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(crop.width * crop.height * 4);
-  const x0 = Math.max(0, crop.x);
-  const x1 = Math.min(srcWidth, crop.x + crop.width);
-  const y0 = Math.max(0, crop.y);
-  const y1 = Math.min(srcHeight, crop.y + crop.height);
-  if (x1 <= x0) {
-    return out;
-  }
-  for (let y = y0; y < y1; y += 1) {
-    const row = src.subarray((y * srcWidth + x0) * 4, (y * srcWidth + x1) * 4);
-    out.set(row, ((y - crop.y) * crop.width + (x0 - crop.x)) * 4);
-  }
-  return out;
-}
-
 /**
  * Synchronously resizes and/or composites an animated GIF to the specified targetWidth.
  * If dimensions already match and no compositing/reencoding is needed, returns original bytes.
@@ -1048,16 +1066,13 @@ export function resizeGifBytes(
     throw new Error(`GIF 리사이즈 실패: ${info.detail}`);
   }
 
-  const crop = options.sourceCrop;
-  const srcW = crop ? crop.width : info.width;
-  const srcH = crop ? crop.height : info.height;
-  const dims = computeResizedGifDimensions(srcW, srcH, targetWidth);
+  const dims = computeResizedGifDimensions(info.width, info.height, targetWidth);
   const dstW = dims.width;
   const dstH = options.targetHeight ? Math.max(1, Math.round(options.targetHeight)) : dims.height;
 
   const needsReencode =
     Boolean(options.forceReencode) ||
-    crop !== undefined ||
+    Boolean(options.imageMatrix) ||
     Boolean(options.backgroundRgba) ||
     Boolean(options.overlayRgba) ||
     info.transparencyIssue !== null ||
@@ -1069,16 +1084,15 @@ export function resizeGifBytes(
   }
 
   const decoded = decodeGif(bytes);
-  const resizer = options.resizeFrame ?? resizeRgbaBilinear;
+  const resizer = options.resizeFrame ?? drawRgbaFrame;
   const writer = new ByteWriter();
   writeGifHeader(writer, dstW, dstH, decoded.loopCount);
 
   for (const frame of decoded.frames) {
-    const sourceRgba = crop
-      ? cropRgba(frame.rgba, decoded.width, decoded.height, crop)
-      : frame.rgba;
     const resizedRgba =
-      srcW === dstW && srcH === dstH ? sourceRgba : resizer(sourceRgba, srcW, srcH, dstW, dstH);
+      !options.imageMatrix && decoded.width === dstW && decoded.height === dstH
+        ? frame.rgba
+        : resizer(frame.rgba, decoded.width, decoded.height, dstW, dstH, options.imageMatrix);
     const composited = compositeRgbaFrame(resizedRgba, dstW, dstH, {
       backgroundRgba: options.backgroundRgba,
       overlayRgba: options.overlayRgba,
@@ -1105,16 +1119,13 @@ export async function resizeGifBytesAsync(
     throw new Error(`GIF 리사이즈 실패: ${info.detail}`);
   }
 
-  const crop = options.sourceCrop;
-  const srcW = crop ? crop.width : info.width;
-  const srcH = crop ? crop.height : info.height;
-  const dims = computeResizedGifDimensions(srcW, srcH, targetWidth);
+  const dims = computeResizedGifDimensions(info.width, info.height, targetWidth);
   const dstW = dims.width;
   const dstH = options.targetHeight ? Math.max(1, Math.round(options.targetHeight)) : dims.height;
 
   const needsReencode =
     Boolean(options.forceReencode) ||
-    crop !== undefined ||
+    Boolean(options.imageMatrix) ||
     Boolean(options.backgroundRgba) ||
     Boolean(options.overlayRgba) ||
     info.transparencyIssue !== null ||
@@ -1126,7 +1137,7 @@ export async function resizeGifBytesAsync(
   }
 
   const decoded = decodeGif(bytes);
-  const resizer = options.resizeFrame ?? resizeRgbaBilinear;
+  const resizer = options.resizeFrame ?? drawRgbaFrame;
   const writer = new ByteWriter();
   writeGifHeader(writer, dstW, dstH, decoded.loopCount);
 
@@ -1135,11 +1146,10 @@ export async function resizeGifBytesAsync(
     if (options.onProgress) {
       await options.onProgress(i + 1, decoded.frames.length);
     }
-    const sourceRgba = crop
-      ? cropRgba(frame.rgba, decoded.width, decoded.height, crop)
-      : frame.rgba;
     const resizedRgba =
-      srcW === dstW && srcH === dstH ? sourceRgba : resizer(sourceRgba, srcW, srcH, dstW, dstH);
+      !options.imageMatrix && decoded.width === dstW && decoded.height === dstH
+        ? frame.rgba
+        : resizer(frame.rgba, decoded.width, decoded.height, dstW, dstH, options.imageMatrix);
     const composited = compositeRgbaFrame(resizedRgba, dstW, dstH, {
       backgroundRgba: options.backgroundRgba,
       overlayRgba: options.overlayRgba,

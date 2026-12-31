@@ -1,4 +1,6 @@
+import { findCutPoint, type CutGuides, type CutKind } from './cutPoints';
 import type { GifInspectionResult, GifTransparencyIssue } from './gif';
+import { computeImagePlacement, type ImageMatrix, type ImageTransform } from './imagePlacement';
 import {
   buildMotionIntervals,
   MOTION_GIF_MAX_HEIGHT,
@@ -9,8 +11,12 @@ import { sanitizeZipFilename } from './zip';
 
 export const COORD_EPSILON = 1e-4;
 export const MAX_FRAME_WIDTH = 16_000;
-export const MAX_VERIFIED_JPEG_HEIGHT = 16_000;
-export const MAX_JPEG_PIXEL_AREA = 32_000_000;
+/**
+ * Figma 126 데스크톱에서 출력 크기와 픽셀을 확인한 범위(3440×30000까지).
+ * 32,768 px를 넘기면 Figma가 오류 없이 이미지를 축소하므로 그 위로 올리면 안 된다.
+ */
+export const MAX_VERIFIED_JPEG_HEIGHT = 30_000;
+export const MAX_JPEG_PIXEL_AREA = 103_200_000;
 export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
 /** 'motion' slices have no source file: Figma renders their Motion timeline to a GIF. */
@@ -26,22 +32,6 @@ export interface LocalBox {
   top: number;
   right: number;
   bottom: number;
-}
-
-/** CROP fill mapping from layer unit space to image unit space: image = scale * layer + offset. */
-export interface FillCropTransform {
-  scaleX: number;
-  scaleY: number;
-  offsetX: number;
-  offsetY: number;
-}
-
-/** Integer rect in GIF pixels. May extend past the image, where it is transparent. */
-export interface GifSourceCrop {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
 }
 
 /** How to export a vertically clipped GIF: only its visible part, or the whole layer. */
@@ -81,13 +71,12 @@ export interface GifPlacementInput {
   hasMaskIssue: boolean;
   /** Part of the layer left visible by clipping ancestors, or null when fully hidden. */
   visibleBox: LocalBox | null;
-  /** Null unless scaleMode is CROP with an axis-aligned, unflipped transform. */
-  cropTransform: FillCropTransform | null;
   /** Defaults to 'visible'. Only used when the layer is vertically clipped. */
   clipMode?: GifClipMode;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   scaleMode: string;
+  imageTransform: ImageTransform | null;
   hasImageRotationOrFilters: boolean;
   hasUnsupportedImageStroke: boolean;
   occludingLayerNames: readonly string[];
@@ -116,6 +105,8 @@ export type ExportPlanItem =
       bottom: number;
       warnings: string[];
       autoSplitByLimit: boolean;
+      /** 최대 높이 때문에 아래쪽을 잘랐을 때, 그 위치를 고른 이유 */
+      cutKind: CutKind | null;
     }
   | {
       kind: 'gif';
@@ -136,13 +127,14 @@ export type ExportPlanItem =
       sourceKind: GifSourceKind;
       manualFileName: string | null;
       hasOverlay: boolean;
-      hasTransparency: boolean;
-      /** Set when the layer is vertically clipped: the GIF region to export. */
-      sourceCrop: GifSourceCrop | null;
-      /** Height of the exported GIF in frame px. Exceeds "height" when a clipped GIF is exported whole. */
-      gifFrameHeight: number;
-      /** Distance in frame px from the exported GIF's top edge to this slice's top. */
+      /** 투명하거나 이미지가 레이어를 다 덮지 않아 뒤 배경을 합성해야 한다. */
+      needsBackground: boolean;
+      /** 출력 GIF 높이(px). 잘린 GIF를 전체로 내보내면 이 구간보다 길다. */
+      outputHeight: number;
+      /** 출력 GIF 위쪽 끝에서 이 구간 위쪽까지의 거리(px) */
       sliceOffsetY: number;
+      /** 이미지를 그릴 위치. null이면 전체를 그대로 채운다. */
+      imageMatrix: ImageMatrix | null;
     };
 
 export interface ExportPlanInput {
@@ -155,6 +147,8 @@ export interface ExportPlanInput {
   isRootAnimated?: boolean;
   unsupportedImageStrokeNodes?: readonly string[];
   maxStaticHeight: number | null;
+  /** 없으면 한도에서 그대로 자른다. */
+  cutGuides?: CutGuides;
   verifiedMaxJpegHeight?: number;
   unconfirmedManualSourceKeys?: readonly string[];
   scale?: number;
@@ -180,68 +174,42 @@ export interface ExportPlan {
   warnings: PlanIssue[];
 }
 
+/**
+ * 플러그인이 알아서 처리해 사용자가 할 일이 없는 경고. 화면에는 숨기고 버그 제보에만 남긴다.
+ * 새 경고는 여기 추가하기 전까지 화면에 보인다.
+ */
+const AUTO_HANDLED_WARNING_CODES: ReadonlySet<string> = new Set([
+  'root-fractional-dimensions-rounded',
+  'max-static-height-capped',
+  'gif-transparent',
+  'gif-fractional-vertical-rounded',
+  'gif-size-mismatch',
+  'gif-clipped-vertically', // 화면에서는 선택 항목으로 따로 보여준다
+  'gif-fully-clipped',
+  'gif-occluded-by-foreground',
+  'auto-split-by-verified-limit',
+]);
+
+export function getActionableWarnings(plan: ExportPlan): PlanIssue[] {
+  return plan.warnings.filter((w) => !AUTO_HANDLED_WARNING_CODES.has(w.code));
+}
+
 interface ValidatedGifInterval {
   candidate: GifPlacementInput;
   top: number;
   bottom: number;
   gifWidth: number;
   gifHeight: number;
-  sourceCrop: GifSourceCrop | null;
   gifFrameHeight: number;
+  /** 출력 GIF 위쪽 끝을 기준으로 한 레이어 전체의 위치(프레임 px) */
+  layerTop: number;
+  layerHeight: number;
   sliceOffsetY: number;
   warnings: string[];
 }
 
 function isNearInteger(value: number): boolean {
   return Number.isFinite(value) && Math.abs(value - Math.round(value)) <= COORD_EPSILON;
-}
-
-/**
- * Maps the visible part of a layer back to GIF pixels, following the fill's scale mode.
- * Returns null when the fill mapping is unknown.
- */
-export function computeGifSourceCrop(
-  layer: LocalBox,
-  visible: LocalBox,
-  gifWidth: number,
-  gifHeight: number,
-  scaleMode: string,
-  cropTransform: FillCropTransform | null,
-): GifSourceCrop | null {
-  const layerW = layer.right - layer.left;
-  const layerH = layer.bottom - layer.top;
-  if (layerW <= 0 || layerH <= 0) {
-    return null;
-  }
-
-  // GIF pixels per layer pixel, and the GIF pixel at the layer's top-left corner.
-  let perX: number;
-  let perY: number;
-  let originX: number;
-  let originY: number;
-  if (scaleMode === 'CROP') {
-    if (!cropTransform) {
-      return null;
-    }
-    perX = (cropTransform.scaleX * gifWidth) / layerW;
-    perY = (cropTransform.scaleY * gifHeight) / layerH;
-    originX = cropTransform.offsetX * gifWidth;
-    originY = cropTransform.offsetY * gifHeight;
-  } else if (scaleMode === 'FILL' || scaleMode === 'FIT') {
-    const pick = scaleMode === 'FILL' ? Math.min : Math.max;
-    perX = pick(gifWidth / layerW, gifHeight / layerH);
-    perY = perX;
-    originX = (gifWidth - layerW * perX) / 2;
-    originY = (gifHeight - layerH * perY) / 2;
-  } else {
-    return null;
-  }
-
-  const x = Math.round(originX + (visible.left - layer.left) * perX);
-  const y = Math.round(originY + (visible.top - layer.top) * perY);
-  const right = Math.round(originX + (visible.right - layer.left) * perX);
-  const bottom = Math.round(originY + (visible.bottom - layer.top) * perY);
-  return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) };
 }
 
 function describeTransparencyIssue(issue: GifTransparencyIssue): string {
@@ -340,7 +308,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       input.frameName,
       null,
-      '루트 상세페이지 프레임이 회전·기울임·반전되어 있습니다. 축에 정렬된 프레임을 선택하세요.',
+      '상세페이지 프레임이 회전·기울임·반전되어 있습니다. 회전을 0°로 되돌리거나 다른 프레임을 선택하세요.',
     );
   }
   if (!Number.isFinite(input.frameWidth) || !Number.isFinite(input.frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
@@ -350,7 +318,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       input.frameName,
       null,
-      `루트 프레임 크기(${input.frameWidth}×${input.frameHeight})는 양의 정수 픽셀이어야 합니다.`,
+      `프레임 크기(${input.frameWidth}×${input.frameHeight})가 올바르지 않습니다. 너비와 높이를 1 px 이상으로 바꾸세요.`,
     );
   } else if (!isNearInteger(input.frameWidth) || !isNearInteger(input.frameHeight)) {
     pushWarning(
@@ -368,7 +336,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       input.frameName,
       null,
-      `프레임 너비(${frameWidth} px)가 렌더러 검증 상한(${MAX_FRAME_WIDTH.toLocaleString('en-US')} px)을 초과해 JPEG를 생성할 수 없습니다.`,
+      `출력 너비(${outputWidth.toLocaleString('en-US')} px)가 최대 ${MAX_FRAME_WIDTH.toLocaleString('en-US')} px를 넘습니다. 배율을 낮추거나 프레임 너비를 줄이세요.`,
     );
   }
 
@@ -380,7 +348,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         null,
         null,
         null,
-        '정적 구간 최대 높이는 1 이상의 정수 픽셀이어야 합니다.',
+        '세부 옵션(⋯)의 정적 최대 높이를 1 이상의 정수로 입력하거나 체크를 끄세요.',
       );
     } else if (verifiedMaxJpegHeight >= 1) {
       if (input.maxStaticHeight > verifiedMaxJpegHeight) {
@@ -405,7 +373,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       strokeNodeName,
       null,
-      `“${strokeNodeName}”에 이미지 선(stroke)으로 GIF가 포함되어 있습니다. 첫 버전에서는 선(stroke) GIF를 지원하지 않습니다.`,
+      `“${strokeNodeName}”의 선(stroke)에 GIF가 들어 있습니다. GIF를 선이 아닌 채우기(fill)로 옮기세요.`,
     );
   }
 
@@ -436,7 +404,6 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     const isClippedVertically = clippedTop > clipLimit || clippedBottom > clipLimit;
     const isClippedHorizontally = clippedLeft > clipLimit || clippedRight > clipLimit;
     const exportFull = isClippedVertically && candidate.clipMode === 'full';
-    let sourceCrop: GifSourceCrop | null = null;
 
     if (unconfirmedSet.has(candidate.sourceKey)) {
       candidateOk = false;
@@ -445,7 +412,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”에 직접 지정한 GIF 매칭을 확인해 주세요.`,
+        `“${candidate.nodeName}”에 지정한 GIF가 맞는지 세부 옵션(⋯)의 ‘GIF 수동 지정’에서 ‘적용 확인’을 체크하세요.`,
       );
     }
 
@@ -491,7 +458,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”(${candidate.nodeType})은 지원하지 않는 GIF 레이어입니다. 자식이 없는 RECTANGLE 또는 FRAME만 지원합니다.`,
+        `“${candidate.nodeName}”(${candidate.nodeType})은 지원하지 않는 GIF 레이어입니다. GIF를 사각형이나 안이 빈 프레임의 채우기로 옮기세요.`,
       );
     }
 
@@ -502,7 +469,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상에 둥근 모서리(cornerRadius)가 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상에 둥근 모서리가 있습니다. 모서리 반경을 0으로 바꾸세요.`,
       );
     }
 
@@ -513,7 +480,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상에 보이는 선(stroke)이 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상에 선(stroke)이 있습니다. 선을 숨기거나 삭제하세요.`,
       );
     }
 
@@ -524,7 +491,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상에 효과(그림자/블러)가 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상에 그림자나 블러 효과가 있습니다. 효과를 숨기거나 삭제하세요.`,
       );
     }
 
@@ -535,7 +502,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상의 투명도(<100%) 또는 비표준 블렌딩 모드는 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상에 투명도나 블렌드 모드가 적용되어 있습니다. 불투명도를 100%, 블렌드 모드를 기본값으로 바꾸세요.`,
       );
     }
 
@@ -546,7 +513,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상이 마스크(isMask)의 영향을 받아 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상에 마스크가 적용되어 있습니다. 마스크를 해제하세요.`,
       );
     }
 
@@ -557,53 +524,28 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 좌우가 상위 프레임 클리핑 영역에 의해 잘려 있어(왼쪽 ${clippedLeft.toFixed(1)} px, 오른쪽 ${clippedRight.toFixed(1)} px) 지원하지 않습니다.`,
+        `“${candidate.nodeName}”의 왼쪽이나 오른쪽이 상위 프레임에 잘려 있습니다(왼쪽 ${clippedLeft.toFixed(1)} px, 오른쪽 ${clippedRight.toFixed(1)} px). 프레임 폭에 맞게 옮기거나 크기를 줄이세요.`,
       );
     } else if (isClippedVertically && candidate.gifInspection?.ok) {
-      const layerBox: LocalBox = {
-        left: candidate.localLeft,
-        top: candidate.localTop,
-        right: candidate.localRight,
-        bottom: candidate.localBottom,
-      };
-      sourceCrop = computeGifSourceCrop(
-        layerBox,
-        exportFull ? layerBox : visible,
-        candidate.gifInspection.width,
-        candidate.gifInspection.height,
-        candidate.scaleMode,
-        candidate.cropTransform,
+      const msg = `“${candidate.nodeName}”이 상위 프레임에 의해 잘려 있어(위 ${clippedTop.toFixed(1)} px, 아래 ${clippedBottom.toFixed(1)} px) ${exportFull ? '가려진 부분까지 전체를' : '보이는 영역만'} GIF로 내보냅니다.`;
+      clippedGifs.push({
+        sourceKey: candidate.sourceKey,
+        nodeId: candidate.nodeId,
+        nodeName: candidate.nodeName,
+        mode: exportFull ? 'full' : 'visible',
+        clippedTop,
+        clippedBottom,
+        visibleHeight: Math.round(visible.bottom) - Math.round(visible.top),
+        fullHeight: Math.round(candidate.localBottom - candidate.localTop),
+      });
+      itemWarnings.push(msg);
+      pushWarning(
+        'gif-clipped-vertically',
+        candidate.nodeId,
+        candidate.nodeName,
+        candidate.sourceKey,
+        msg,
       );
-      if (sourceCrop) {
-        const msg = `“${candidate.nodeName}”이 상위 프레임에 의해 잘려 있어(위 ${clippedTop.toFixed(1)} px, 아래 ${clippedBottom.toFixed(1)} px) ${exportFull ? '가려진 부분까지 전체를' : '보이는 영역만'} GIF로 내보냅니다.`;
-        clippedGifs.push({
-          sourceKey: candidate.sourceKey,
-          nodeId: candidate.nodeId,
-          nodeName: candidate.nodeName,
-          mode: exportFull ? 'full' : 'visible',
-          clippedTop,
-          clippedBottom,
-          visibleHeight: Math.round(visible.bottom) - Math.round(visible.top),
-          fullHeight: Math.round(candidate.localBottom - candidate.localTop),
-        });
-        itemWarnings.push(msg);
-        pushWarning(
-          'gif-clipped-vertically',
-          candidate.nodeId,
-          candidate.nodeName,
-          candidate.sourceKey,
-          msg,
-        );
-      } else if (candidate.scaleMode === 'CROP') {
-        candidateOk = false;
-        pushError(
-          'gif-clipped-by-ancestor',
-          candidate.nodeId,
-          candidate.nodeName,
-          candidate.sourceKey,
-          `“${candidate.nodeName}”이 상위 프레임에 의해 잘려 있고 이미지 크롭에 회전 또는 반전이 있어 보이는 영역을 계산할 수 없습니다.`,
-        );
-      }
     }
 
     if (candidate.hasMultipleImageFills) {
@@ -613,7 +555,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”에 가시 IMAGE 채우기가 2개 이상 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}”에 이미지 채우기가 2개 이상 있습니다. GIF 하나만 남기고 숨기거나 삭제하세요.`,
       );
     }
 
@@ -624,7 +566,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 GIF 채우기 위에 다른 가시 채우기([IMAGE, SOLID] 등)가 덮여 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}”의 GIF 위에 다른 채우기가 덮여 있습니다. 위에 있는 채우기를 숨기거나 삭제하세요.`,
       );
     }
 
@@ -635,12 +577,8 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 이미지 채우기 모드(${candidate.scaleMode})는 지원하지 않습니다. FILL, FIT 또는 CROP으로 설정하세요.`,
+        `“${candidate.nodeName}”의 이미지 채우기 모드(${candidate.scaleMode})는 지원하지 않습니다. Fill, Fit 또는 Crop으로 바꾸세요.`,
       );
-    } else if (candidate.scaleMode === 'CROP' && !isClippedVertically) {
-      const msg = `“${candidate.nodeName}”의 채우기 모드가 CROP입니다. 원본 GIF 바이트는 크롭 없이 그대로 저장됩니다.`;
-      itemWarnings.push(msg);
-      pushWarning('gif-crop-mode', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
     }
 
     if (candidate.hasImageRotationOrFilters) {
@@ -650,7 +588,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 이미지 채우기에 회전 또는 필터가 적용되어 지원하지 않습니다.`,
+        `“${candidate.nodeName}”의 이미지에 회전이나 색 보정이 적용되어 있습니다. 이미지 설정을 기본값으로 되돌리세요.`,
       );
     }
 
@@ -661,7 +599,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”에 지원하지 않는 이미지 선(stroke)이 있습니다.`,
+        `“${candidate.nodeName}”의 선(stroke)에 이미지가 들어 있습니다. 이미지 선을 삭제하세요.`,
       );
     }
 
@@ -672,7 +610,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}” 또는 상위 조상이 회전·반전·기울임되어 있어 지원하지 않습니다.`,
+        `“${candidate.nodeName}” 또는 상위 조상이 회전·반전·기울임되어 있습니다. 회전과 반전을 되돌리세요.`,
       );
     }
 
@@ -695,7 +633,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 가로 배치(X=${candidate.localLeft.toFixed(1)}..${candidate.localRight.toFixed(1)}, 폭 ${layerWidth.toFixed(1)} px)가 프레임 전체 폭(${frameWidth} px)과 일치하지 않습니다.`,
+        `“${candidate.nodeName}”이 프레임 폭을 꽉 채우지 않습니다(현재 X ${candidate.localLeft.toFixed(1)}, 너비 ${layerWidth.toFixed(1)} px). X를 0, 너비를 ${frameWidth} px로 맞추세요.`,
       );
     }
 
@@ -718,18 +656,22 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”의 Y 구간([${roundedTop}, ${roundedBottom}))이 프레임 높이([0, ${frameHeight}))를 벗어납니다.`,
+        `“${candidate.nodeName}”이 프레임 위나 아래로 벗어나 있습니다(Y ${roundedTop}–${roundedBottom}, 프레임 높이 ${frameHeight} px). 프레임 안으로 옮기세요.`,
       );
     }
 
     const roundedLayerHeight = roundedBottom - roundedTop;
+    const gifFrameHeight = exportFull
+      ? Math.round(candidate.localBottom - candidate.localTop)
+      : roundedLayerHeight;
     if (candidate.gifInspection && candidate.gifInspection.ok && isFullWidth && roundedLayerHeight > 0) {
       const gifW = candidate.gifInspection.width;
       const gifH = candidate.gifInspection.height;
 
-      if (!sourceCrop && outputWidth > 0 && outputWidth !== gifW) {
-        const resizedH = Math.max(1, Math.round(gifH * (outputWidth / gifW)));
-        const msg = `“${candidate.nodeName}” 원본 GIF(${gifW}×${gifH} px)의 너비를 출력 폭(${outputWidth}×${resizedH} px)에 맞춰 자동 리사이즈합니다.`;
+      const outputHeight = Math.max(1, Math.round(gifFrameHeight * scale));
+
+      if (outputWidth > 0 && (outputWidth !== gifW || outputHeight !== gifH)) {
+        const msg = `“${candidate.nodeName}” 원본 GIF(${gifW}×${gifH} px)를 Figma에 보이는 크기(${outputWidth}×${outputHeight} px)로 내보냅니다.`;
         itemWarnings.push(msg);
         pushWarning('gif-size-mismatch', candidate.nodeId, candidate.nodeName, candidate.sourceKey, msg);
       }
@@ -760,10 +702,11 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         bottom: roundedBottom,
         gifWidth: candidate.gifInspection.width,
         gifHeight: candidate.gifInspection.height,
-        sourceCrop,
-        gifFrameHeight: exportFull
-          ? Math.round(candidate.localBottom - candidate.localTop)
-          : roundedBottom - roundedTop,
+        gifFrameHeight,
+        layerTop: isClippedVertically && !exportFull ? -clippedTop : 0,
+        layerHeight: isClippedVertically
+          ? candidate.localBottom - candidate.localTop
+          : gifFrameHeight,
         sliceOffsetY: exportFull ? Math.max(0, clippedTop) : 0,
         warnings: itemWarnings,
       });
@@ -781,7 +724,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         curr.candidate.nodeId,
         curr.candidate.nodeName,
         curr.candidate.sourceKey,
-        `GIF 레이어 “${prev.candidate.nodeName}”([${prev.top}, ${prev.bottom}))과 “${curr.candidate.nodeName}”([${curr.top}, ${curr.bottom}))의 Y 구간이 겹칩니다.`,
+        `GIF “${prev.candidate.nodeName}”(Y ${prev.top}–${prev.bottom})과 “${curr.candidate.nodeName}”(Y ${curr.top}–${curr.bottom})이 세로로 겹칩니다. 겹치지 않게 위아래로 떨어뜨리세요.`,
       );
     }
   }
@@ -852,7 +795,11 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
 
     let pos = start;
     while (pos < end) {
-      const chunkEnd = Math.min(pos + effectiveMaxJpegHeight, end);
+      const cut =
+        end - pos > effectiveMaxJpegHeight
+          ? findCutPoint(pos, effectiveMaxJpegHeight, input.cutGuides)
+          : null;
+      const chunkEnd = cut?.y ?? end;
       const chunkWarnings: string[] = [];
       if (hitVerifiedLimit) {
         chunkWarnings.push(
@@ -867,6 +814,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         bottom: chunkEnd,
         warnings: chunkWarnings,
         autoSplitByLimit: hitVerifiedLimit,
+        cutKind: cut?.kind ?? null,
       });
       pos = chunkEnd;
     }
@@ -874,6 +822,20 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
 
   const gifItems: Array<Omit<Extract<ExportPlanItem, { kind: 'gif' }>, 'index' | 'filename'>> = [];
   for (const gif of validGifs) {
+    const outputHeight = Math.max(1, Math.round(gif.gifFrameHeight * scale));
+    const placement = computeImagePlacement({
+      scaleMode: gif.candidate.scaleMode,
+      imageTransform: gif.candidate.imageTransform,
+      imageWidth: gif.gifWidth,
+      imageHeight: gif.gifHeight,
+      outputWidth,
+      outputHeight,
+      layerTop: gif.layerTop * scale,
+      layerHeight: gif.layerHeight * scale,
+    });
+    const isTransparent =
+      gif.candidate.gifInspection?.ok === true &&
+      gif.candidate.gifInspection.transparencyIssue !== null;
     gifItems.push({
       kind: 'gif',
       width: frameWidth,
@@ -891,17 +853,10 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       sourceKind: gif.candidate.sourceKind,
       manualFileName: gif.candidate.manualFileName,
       hasOverlay: gif.candidate.occludingLayerNames.length > 0,
-      hasTransparency:
-        (gif.candidate.gifInspection?.ok === true &&
-          gif.candidate.gifInspection.transparencyIssue !== null) ||
-        (gif.sourceCrop !== null &&
-          (gif.sourceCrop.x < 0 ||
-            gif.sourceCrop.y < 0 ||
-            gif.sourceCrop.x + gif.sourceCrop.width > gif.gifWidth ||
-            gif.sourceCrop.y + gif.sourceCrop.height > gif.gifHeight)),
-      sourceCrop: gif.sourceCrop,
-      gifFrameHeight: gif.gifFrameHeight,
-      sliceOffsetY: gif.sliceOffsetY,
+      needsBackground: isTransparent || !placement.coversOutput,
+      outputHeight,
+      sliceOffsetY: Math.round(gif.sliceOffsetY * scale),
+      imageMatrix: placement.matrix,
     });
   }
 
@@ -932,10 +887,10 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       sourceKind: 'motion',
       manualFileName: null,
       hasOverlay: false,
-      hasTransparency: false,
-      sourceCrop: null,
-      gifFrameHeight: height,
+      needsBackground: false,
+      outputHeight,
       sliceOffsetY: 0,
+      imageMatrix: null,
     });
   }
   gifItems.sort((a, b) => a.top - b.top);
@@ -980,7 +935,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         null,
         null,
         null,
-        '내부 분할 계획 연속성 검증에 실패했습니다.',
+        '분할 위치를 계산하지 못했습니다. 아래 버그 제보로 알려주세요.',
       );
       break;
     }
@@ -992,7 +947,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       null,
       null,
       null,
-      '내부 분할 계획이 프레임 전체 높이를 덮지 못했습니다.',
+      '분할 위치를 계산하지 못했습니다. 아래 버그 제보로 알려주세요.',
     );
   }
 

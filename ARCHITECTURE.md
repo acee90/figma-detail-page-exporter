@@ -4,7 +4,7 @@
 
 ## 1. 실행 구조
 
-TypeScript를 사용한다. 빌드 결과는 `manifest.json`, Figma API를 호출하는 `main.js`, 브라우저 코드를 인라인한 `ui.html`로 구성한다. 매니페스트는 `editorType: ["figma"]`, `documentAccess: "dynamic-page"`, `networkAccess.allowedDomains: ["none"]`을 사용한다. 플러그인에서 외부 서버로 문서나 파일을 전송하지 않는다. Figma는 이미지 바이트 요청 시 자체 문서의 이미지를 로드할 수 있다. [플러그인 매니페스트](https://developers.figma.com/docs/plugins/manifest/) · [플러그인 실행 모델](https://developers.figma.com/docs/plugins/how-plugins-run/) · [Image API](https://developers.figma.com/docs/plugins/api/Image/)
+TypeScript를 사용한다. 빌드 결과는 `manifest.json`, Figma API를 호출하는 `main.js`, 브라우저 코드를 인라인한 `ui.html`로 구성한다. 매니페스트는 `editorType: ["figma"]`, `documentAccess: "dynamic-page"`, `networkAccess.allowedDomains: ["none"]`으로 설정한다. 버그 제보는 이름을 가리고 이미지를 뺀 JSON 파일로 저장하며 전송하지 않는다. Figma는 이미지 바이트 요청 시 자체 문서의 이미지를 로드할 수 있다. [플러그인 매니페스트](https://developers.figma.com/docs/plugins/manifest/) · [플러그인 실행 모델](https://developers.figma.com/docs/plugins/how-plugins-run/) · [Image API](https://developers.figma.com/docs/plugins/api/Image/)
 
 | 모듈 | 담당 |
 | --- | --- |
@@ -27,9 +27,9 @@ Main과 UI는 `figma.ui.postMessage`와 `parent.postMessage`로 통신한다. �
 ### 배치 검사
 
 - 루트 프레임 자체의 캔버스 좌표 `(x, y)`는 너비·높이가 정수여도 소수점일 수 있다. 노드의 `absoluteTransform`을 루트 프레임의 역변환과 합성해 루트 로컬 좌표 기준 표시 영역을 구하며, GIF 노드와 루트 사이에 회전·뒤집기·기울임이 있는지 검사한다. 너비·높이와 상하단은 정수 픽셀과의 수치 오차만 허용한다(예: `1e-4 px`). 허용 범위를 넘으면 정렬 방법을 안내하고, 루트 프레임의 소수점 캔버스 좌표로 인한 1 px 반올림 오차는 렌더러 단계에서 방어한다.
-- 지원하는 GIF 레이어는 `RECTANGLE` 또는 `cornerRadius = 0`이고 가시 자식이 없는 `FRAME`으로, 최상위 가시 채우기가 단일 `IMAGE` 채우기인 경우다. 불투명한 `IMAGE` 채우기 아래에 깔린 단색 등 불투명 배경 채우기(예: `[SOLID, IMAGE]`)는 출력에 영향을 주지 않으므로 허용하고, GIF 채우기 위의 가시 채우기나 둘 이상의 가시 `IMAGE` 채우기는 오류로 처리한다. 이미지 채우기는 `FILL` 또는 `FIT` 상태이고 회전과 필터가 기본값이어야 하며, 레이어는 `x=0`, `width=frame.width`, 정수 픽셀 상·하단(`0 ≤ top < bottom ≤ frame.height`)을 만족해야 한다. 크기 판정은 세 단계로 나눈다: (a) `layer.width === gif.width && layer.height === gif.height`인 1× 정확 일치는 정상 통과한다. (b) 프레임 전체 폭에서 크롭 없이 비율이 유지된 확대·축소(`|layer.height - Math.round(gif.height * layer.width / gif.width)| <= 1`)는 원본 GIF 바이트를 리사이즈 없이 그대로 저장한다는 크기 불일치 경고를 계획 항목에 첨부해 허용한다. (c) 프레임 폭보다 좁거나, 비율 불일치로 실제 크롭이 발생하거나, `CROP`·`TILE` 모드인 배치는 오류로 차단한다.
+- 지원하는 GIF 레이어는 `RECTANGLE` 또는 `cornerRadius = 0`이고 가시 자식이 없는 `FRAME`으로, 최상위 가시 채우기가 단일 `IMAGE` 채우기인 경우다. 불투명한 `IMAGE` 채우기 아래에 깔린 단색 등 불투명 배경 채우기(예: `[SOLID, IMAGE]`)는 출력에 영향을 주지 않으므로 허용하고, GIF 채우기 위의 가시 채우기나 둘 이상의 가시 `IMAGE` 채우기는 오류로 처리한다. 이미지 채우기는 `FILL`·`FIT`·`CROP` 상태이고 회전과 필터가 기본값이어야 하며, 레이어는 `x=0`, `width=frame.width`, 정수 픽셀 상·하단(`0 ≤ top < bottom ≤ frame.height`)을 만족해야 한다. 출력 크기는 항상 `layer 크기 × 배율`이다. `imagePlacement.ts`가 채우기 모드(`FILL`·`FIT`·`CROP`의 `imageTransform`)로 이미지를 그릴 위치를 계산하고, 프레임마다 그 위치에 그려 다시 인코딩한다. 이미지가 레이어를 다 덮지 않거나 투명하면 뒤 배경을 합성한다. 크기가 같고 자르거나 합성할 것이 없으면 원본 바이트를 그대로 쓴다. 프레임 폭보다 좁은 레이어와 `TILE` 모드는 오류로 차단한다.
 - GIF 레이어와 내부 조상의 투명도, 블렌드 모드, 모서리, 스트로크, 마스크, 효과와 클리핑을 검사한다. Figma의 마스크(`isMask: true`)는 자손이 아니라 같은 부모 내 뒤따르는 형제 노드를 클리핑하므로, GIF 레이어 단계와 각 내부 조상 단계 모두에서 앞선 가시 형제 중 `isMask: true`가 있는지 검사한다. 불투명·기본 합성 상태이어야 하며 클리핑 프레임이 GIF의 위아래를 자르면 채우기 모드에 맞춰 보이는 영역만 크롭하거나(기본값) 가려진 부분까지 전체를 내보내도록 사용자가 고르게 하며, 원본 디자인은 수정하지 않는다. 0.5 px 이하의 차이는 반올림 오차로 허용한다. 좌우가 잘린 GIF는 오류로 처리하고, 완전히 가려진 GIF는 정적 구간에 포함한다. 상호작용을 안전하게 판별할 수 없는 서브트리는 해당 GIF 배치의 검사 오류로 처리한다.
-- 부모의 합성 순서를 따라 GIF 앞쪽에서 보이는 노드를 검사한다. 오토 레이아웃의 `itemReverseZIndex`를 반영해 실제 그리기 순서를 판별하고, 빈 노드나 숨겨진 노드에서 `absoluteRenderBounds`가 `null`일 수 있음과 조상의 `clipsContent: true` 클리핑 범위를 함께 반영해 전경 교차(스트로크·효과 포함)를 검사한다. 렌더 범위가 GIF 영역과 교차할 가능성이 있는 텍스트, 그래픽 또는 효과가 있으면 레이어 이름을 표시한다. 기본 합성 상태의 불투명 GIF 뒤에 깔린 배경은 허용하며, 경계만 닿는 경우는 겹침에서 제외한다. [FrameNode](https://developers.figma.com/docs/plugins/api/FrameNode/) · [RectangleNode](https://developers.figma.com/docs/plugins/api/RectangleNode/)
+- 부모의 합성 순서를 따라 GIF 앞쪽에서 보이는 노드를 검사한다. 오토 레이아웃의 `itemReverseZIndex`를 반영해 실제 그리기 순서를 판별하고, 빈 노드나 숨겨진 노드에서 `absoluteRenderBounds`가 `null`일 수 있음과 조상의 `clipsContent: true` 클리핑 범위를 함께 반영해 전경 교차(스트로크·효과 포함)를 검사한다. 렌더 범위가 GIF 영역과 교차할 가능성이 있는 텍스트, 그래픽 또는 효과가 있으면 레이어 이름을 표시한다. 기본 합성 상태의 불투명 GIF 뒤에 깔린 배경은 허용하며, 경계만 닿거나 0.05 px 이하로 겹치는 경우는 겹침에서 제외한다. 합성용 PNG를 만들 때는 레이어를 `visible = false`가 아니라 `opacity = 0`으로 숨긴다. `visible`을 끄면 오토 레이아웃이 빈자리를 메워 다음 섹션이 GIF 자리로 밀려온다. [FrameNode](https://developers.figma.com/docs/plugins/api/FrameNode/) · [RectangleNode](https://developers.figma.com/docs/plugins/api/RectangleNode/)
 
 ## 3. 출력 계획 (PRD-02, PRD-04~05, PRD-07~09)
 
@@ -43,15 +43,19 @@ type ExportPart =
 
 GIF 구간을 상단 Y 순으로 정렬한다. 이전 구간 하단과 다음 GIF 상단이 같으면 JPEG를 생략하고, 이전 하단이 다음 상단보다 크면 GIF 겹침 오류를 반환한다. 양수 높이인 사이 구간과 마지막 구간을 JPEG로 채운다. GIF가 없으면 `[0, H)`를 JPEG로 계획한다.
 
-MVP에서는 각 JPEG 정적 구간 `[start, end)`에 대해 `effectiveLimit = min(사용자 최대 높이(켜진 경우), 선택한 환경과 폭에서 검증된 최대 출력 높이)`를 적용해 단순 높이 분할을 수행한다. `end - start > effectiveLimit`이면 섹션 탐색이나 확인 절차 없이 `[pos, min(pos + effectiveLimit, end))` 단위로 순차 분할한다. 단순 최대 높이 옵션의 기본값은 꺼짐이지만 렌더러 검증 상한은 항상 자동 적용되며, 유효 한도가 사용자 입력값보다 낮거나 검증 상한으로 자동 분할이 발생하면 UI에 안내를 표시한다. GIF 구간은 분할하지 않는다.
+각 JPEG 정적 구간 `[start, end)`에 `effectiveLimit = min(사용자 최대 높이(켜진 경우), 검증된 최대 출력 높이)`를 적용한다. 구간이 한도보다 길면 아래 "긴 구간을 자르는 위치" 규칙으로 나눈다. 검증된 최대 출력 높이는 30,000 px(출력 기준, 면적 103.2 MP)이다. 32,768 px를 넘기면 Figma가 오류 없이 이미지를 축소한다. 최대 높이 옵션의 기본값은 꺼짐이고, 사용자가 바꾼 값은 `figma.clientStorage`에 저장한다. GIF 구간은 분할하지 않는다.
 
 전체 계획에서 첫 상단이 `0`, 마지막 하단이 `H`, 인접 경계가 동일하고 모든 높이가 양수임을 검사한다. 최종 분할 이후 순서대로 `export-01.jpg`, `export-02.gif` 형식의 파일명을 부여하며, 번호 자릿수는 `max(2, 전체 파일 개수의 자릿수)`다. ZIP 파일명은 선택한 루트 프레임 이름에서 파일 시스템 금지 문자(`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, 제어 문자)를 치환·제거하고 앞뒤 공백과 마침표를 정리해 생성하며, 결과가 비어 있으면 `export.zip`을 기본값으로 사용한다.
 
-### 섹션 우선 분할 · 후속 단계
+### 긴 구간을 자르는 위치
 
-1. 직접 자식 `FRAME`의 이름이 `[section]`으로 시작하면 그 상하단을 후보로 수집한다. `[section]` 접두사를 가진 직접 자식이 없고 루트 프레임이 세로 오토 레이아웃(`layoutMode === 'VERTICAL'`)이면 직접 자식 `FRAME`의 상하단을 기본 후보로 사용한다. 두 경우 모두 정적 구간 내부의 정수 경계만 남기며, 해당 줄을 지나는 다른 가시 자식의 렌더 범위가 있거나 스트로크·그림자가 걸치면 후보에서 제외한다. 루트 프레임 자체의 배경은 경계를 가리지 않는다.
-2. MVP의 단순 높이 분할 함수에 `safeBoundaries`를 전달하도록 확장한다. 각 JPEG 구간에서 `effectiveLimit = min(사용자 최대 높이, 선택한 환경과 폭에서 검증된 최대 출력 높이)`를 적용하되, 구간이 한도를 넘으면 무조건 `start + limit`에서 자르지 않고 시작점 뒤부터 한도까지의 가장 아래쪽 안전한 경계(`safeBoundaries`)를 우선 선택해 자른다. 남은 구간에 같은 규칙을 적용하며, 유효 한도가 입력값보다 낮으면 UI에 함께 표시한다.
-3. 한도 안에 안전한 경계가 없으면 문제 구간과 강제 분할선을 계획에 표시한다. 사용자가 강제 분할을 확인한 경우에만 `start + limit`에서 자른다. 초과 구간과 강제 분할 확인은 JPEG에만 적용한다. 이미 계획된 GIF 구간은 그대로 사용한다.
+분석 단계에서 두 가지를 모은다(`cutGuides`). 하나는 프레임 폭의 90% 이상을 채우는 컨테이너(깊이 3까지)의 상하단이고, 다른 하나는 중간을 자르면 안 되는 레이어의 렌더 범위다. 폭을 채우는 단색·그라디언트 배경은 뒤쪽 목록에서 뺀다. `findCutPoint`는 한도 안에서 다음 순서로 고른다.
+
+1. **섹션 경계:** 다른 레이어가 가로지르지 않는 경계. 한도의 절반을 넘긴 경계 중 바깥쪽 섹션의 가장 아래쪽을 고르고, 없으면 가장 아래쪽 경계를 쓴다. 1.5 px 이하의 겹침은 무시한다.
+2. **레이어 사이:** 한도에서 위로 올라가며 아무 레이어도 걸치지 않는 곳.
+3. **한도:** 둘 다 없으면 한도에서 그대로 자른다.
+
+한도의 10%보다 앞에서는 자르지 않으며, 한도보다 긴 레이어는 어디서 잘라도 끊기므로 판단에서 뺀다. 고른 이유는 리포트의 `cuts`에 `section`, `layer-gap`, `limit`으로 남는다.
 
 ## 4. JPEG 렌더링과 배포 조건 (PRD-04, PRD-06)
 

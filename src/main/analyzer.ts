@@ -6,8 +6,10 @@ import {
   isGifSignature,
   type AnalyzedImageFill,
   type DetectedImageFormat,
-  type FillCropTransform,
+  type CutGuides,
+  type LayerOutline,
   type GifInspectionResult,
+  type ImageTransform,
   type LocalBox,
   type MotionBindings,
   type MotionLayer,
@@ -15,6 +17,11 @@ import {
 import { isTempExportNode, type ExportRootNode } from './renderer';
 
 const IMAGE_READ_CONCURRENCY = 4;
+const MAX_OUTLINE_LAYERS = 400;
+const OUTLINE_DEPTH = 2;
+/** 섹션 경계로 볼 컨테이너의 최대 깊이와 최소 폭 비율 */
+const SECTION_DEPTH = 3;
+const FULL_WIDTH_RATIO = 0.9;
 
 /** Sections taller than this are cut down to the animated area to keep the GIF small. */
 const MAX_MOTION_SECTION_HEIGHT = 2160;
@@ -38,6 +45,7 @@ interface CollectedFillCandidate {
   fillIndex: number;
   imageHash: string;
   scaleMode: string;
+  imageTransform: ImageTransform | null;
   layerWidth: number;
   layerHeight: number;
   localBox: LocalBox;
@@ -50,7 +58,6 @@ interface CollectedFillCandidate {
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
   visibleBox: LocalBox | null;
-  cropTransform: FillCropTransform | null;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   hasImageRotationOrFilters: boolean;
@@ -63,6 +70,8 @@ export interface FrameSceneAnalysis {
   fills: AnalyzedImageFill[];
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
+  layers: LayerOutline[];
+  cutGuides: CutGuides;
 }
 
 function invertTransform(t: Transform): Matrix2x3 | null {
@@ -193,10 +202,13 @@ function intersectBoxes(a: LocalBox, b: LocalBox): LocalBox | null {
   return { left, top, right, bottom };
 }
 
-function boxesStrictlyOverlap(a: LocalBox, b: LocalBox): boolean {
+/** 맞닿은 레이어도 좌표 오차로 0.001px쯤 겹친다. 화면에 보이지 않는 겹침은 합성하지 않는다. */
+const MIN_VISIBLE_OVERLAP_PX = 0.05;
+
+export function boxesVisiblyOverlap(a: LocalBox, b: LocalBox): boolean {
   return (
-    Math.min(a.right, b.right) - Math.max(a.left, b.left) > COORD_EPSILON &&
-    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > COORD_EPSILON
+    Math.min(a.right, b.right) - Math.max(a.left, b.left) > MIN_VISIBLE_OVERLAP_PX &&
+    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > MIN_VISIBLE_OVERLAP_PX
   );
 }
 
@@ -209,20 +221,6 @@ function clipBox(box: LocalBox, clipBoxes: readonly LocalBox[]): LocalBox | null
     }
   }
   return visible;
-}
-
-function getCropTransform(paint: ImagePaint): FillCropTransform | null {
-  const t = paint.scaleMode === 'CROP' ? paint.imageTransform : undefined;
-  if (
-    !t ||
-    Math.abs(t[0][1]) > COORD_EPSILON ||
-    Math.abs(t[1][0]) > COORD_EPSILON ||
-    t[0][0] <= 0 ||
-    t[1][1] <= 0
-  ) {
-    return null;
-  }
-  return { scaleX: t[0][0], scaleY: t[1][1], offsetX: t[0][2], offsetY: t[1][2] };
 }
 
 export function detectImageFormat(bytes: Uint8Array): DetectedImageFormat {
@@ -281,6 +279,14 @@ function isPaintVisible(paint: Paint | undefined): boolean {
     return false;
   }
   return (paint.opacity ?? 1) > 0;
+}
+
+function visibleFillTypes(node: SceneNode): string[] {
+  if (!('fills' in node)) return [];
+  if (node.fills === figma.mixed) return ['MIXED'];
+  return Array.isArray(node.fills)
+    ? (node.fills as readonly Paint[]).filter((p) => isPaintVisible(p)).map((p) => p.type)
+    : [];
 }
 
 function hasVisibleCornerRadius(node: SceneNode): boolean {
@@ -492,6 +498,9 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
   const mixedFillNodeNames: string[] = [];
   const imageStrokeCandidates: Array<{ nodeName: string; imageHash: string }> = [];
   const paintEntries: PaintOrderEntry[] = [];
+  const layers: LayerOutline[] = [];
+  const sectionEdges = new Map<string, { y: number; depth: number }>();
+  const contentSpans = new Map<string, readonly [number, number]>();
   let paintCounter = 0;
 
   function walk(
@@ -525,6 +534,38 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
 
     const internalAncestors = isRoot ? [] : ancestors.filter((a) => a.id !== root.id);
     const { box: localBox, axisAligned: nodeAxisAligned } = getNodeLocalBox(rootInverse, node);
+
+    const fillTypes = visibleFillTypes(node);
+    const isContainer = 'children' in node;
+    const isFullWidth = localBox.right - localBox.left >= root.width * FULL_WIDTH_RATIO;
+    if (!isRoot && isContainer && isFullWidth && ancestors.length <= SECTION_DEPTH) {
+      for (const y of [localBox.top, localBox.bottom]) {
+        const key = `${Math.round(y)}:${ancestors.length}`;
+        sectionEdges.set(key, { y: Math.round(y), depth: ancestors.length });
+      }
+    }
+    if (!isRoot && nodePaintsVisiblePixels(node)) {
+      // 폭을 채우는 단색·그라디언트 배경은 어디서 잘라도 끊겨 보이지 않는다.
+      const isPlainBackground =
+        isFullWidth &&
+        (isContainer || node.type === 'RECTANGLE') &&
+        fillTypes.every((t) => t === 'SOLID' || t.startsWith('GRADIENT'));
+      const span = isPlainBackground ? null : computeClippedRenderBox(rootInverse, node, clipBoxes);
+      if (span && span.bottom > span.top) {
+        const pair = [Math.round(span.top * 100) / 100, Math.round(span.bottom * 100) / 100] as const;
+        contentSpans.set(pair.join(':'), pair);
+      }
+    }
+    const hasMedia = fillTypes.some((t) => t === 'IMAGE' || t === 'VIDEO' || t === 'MIXED');
+    if ((hasMedia || ancestors.length <= OUTLINE_DEPTH) && layers.length < MAX_OUTLINE_LAYERS) {
+      layers.push({
+        id: node.id,
+        type: node.type,
+        depth: ancestors.length,
+        ...localBox,
+        fills: fillTypes,
+      });
+    }
 
     if ('strokes' in node && Array.isArray(node.strokes)) {
       for (const stroke of node.strokes) {
@@ -598,6 +639,8 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
               fillIndex,
               imageHash: paint.imageHash ?? '',
               scaleMode: paint.scaleMode,
+              imageTransform:
+                paint.scaleMode === 'CROP' && paint.imageTransform ? paint.imageTransform : null,
               layerWidth: node.width,
               layerHeight: node.height,
               localBox,
@@ -610,7 +653,6 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
               hasUnsupportedBlendOrOpacity,
               hasMaskIssue,
               visibleBox,
-              cropTransform: getCropTransform(paint),
               hasMultipleImageFills,
               hasVisibleFillAboveGif,
               hasImageRotationOrFilters: hasImageRotationOrFilterValues(paint),
@@ -705,7 +747,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       if (entry.node.id === c.nodeId || entry.ancestorIds.has(c.nodeId)) {
         continue;
       }
-      if (c.visibleBox && boxesStrictlyOverlap(c.visibleBox, entry.clippedRenderBox)) {
+      if (c.visibleBox && boxesVisiblyOverlap(c.visibleBox, entry.clippedRenderBox)) {
         if (!seenOccluding.has(entry.node.name)) {
           seenOccluding.add(entry.node.name);
           occludingNames.push(entry.node.name);
@@ -721,6 +763,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       fillIndex: c.fillIndex,
       imageHash: c.imageHash,
       scaleMode: c.scaleMode,
+      imageTransform: c.imageTransform,
       layerWidth: c.layerWidth,
       layerHeight: c.layerHeight,
       localLeft: c.localBox.left,
@@ -736,7 +779,6 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       hasUnsupportedBlendOrOpacity: c.hasUnsupportedBlendOrOpacity,
       hasMaskIssue: c.hasMaskIssue,
       visibleBox: c.visibleBox,
-      cropTransform: c.cropTransform,
       hasMultipleImageFills: c.hasMultipleImageFills,
       hasVisibleFillAboveGif: c.hasVisibleFillAboveGif,
       hasImageRotationOrFilters: c.hasImageRotationOrFilters,
@@ -754,6 +796,11 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
     fills,
     mixedFillNodeNames,
     unsupportedImageStrokeNodes: Array.from(unsupportedImageStrokeNodeSet),
+    layers,
+    cutGuides: {
+      sectionEdges: [...sectionEdges.values()],
+      content: [...contentSpans.values()],
+    },
   };
 }
 

@@ -7,7 +7,7 @@
     <!-- INLINE_STYLE -->
   </head>
   <body>
-    <main id="app" class="app">
+    <main id="app" class="app" aria-busy="true">
       <!-- Native Figma Export Header -->
       <header class="export-header">
         <div class="header-title-group">
@@ -110,11 +110,25 @@
 
         <div id="manual-fills-section" class="manual-fills-section hidden">
           <div class="setting-divider"></div>
-          <div class="sub-header">
-            <span>GIF 수동 지정</span>
+          <button
+            id="fills-toggle-btn"
+            class="preview-toggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="fills-content"
+          >
+            <span class="preview-toggle-left">
+              <svg id="fills-chevron" class="preview-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+                <path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>GIF 수동 지정</span>
+            </span>
             <span id="fills-count" class="count-pill">0</span>
+          </button>
+          <div id="fills-content" class="fills-content hidden">
+            <p class="help-text">GIF를 자동으로 읽지 못했을 때만 원본 파일을 직접 지정하세요.</p>
+            <ul id="fills-list" class="fills-list"></ul>
           </div>
-          <ul id="fills-list" class="fills-list"></ul>
         </div>
 
         <div class="setting-divider"></div>
@@ -130,9 +144,16 @@
 
       <!-- Primary Figma Export Button -->
       <section class="export-action-area">
-        <button id="export-btn" class="figma-export-btn" type="button" disabled>
-          Export
+        <button id="export-btn" class="figma-export-btn is-loading" type="button" aria-describedby="export-guide-text" disabled>
+          <span id="export-spinner" class="spinner" aria-hidden="true"></span>
+          <span id="export-label">프레임 분석 중…</span>
         </button>
+
+        <div id="export-guide" class="export-guide hidden">
+          <span id="export-guide-text"></span>
+          <button id="guide-reanalyze-btn" class="btn-mini" type="button">다시 분석</button>
+        </div>
+        <span id="sr-status" class="sr-only" role="status"></span>
 
         <div id="progress-box" class="progress-box hidden">
           <div class="progress-top">
@@ -158,44 +179,39 @@
       </section>
 
       <!-- Compact Status / Error Banners -->
-      <p id="selection-hint" class="selection-hint hidden"></p>
-      <div id="stale-warning" class="notice notice-warn hidden"></div>
       <div id="export-status" class="notice hidden"></div>
 
       <section id="issues-box" class="issues-box hidden" aria-label="확인 필요">
         <ul id="issues-list" class="issues-list"></ul>
       </section>
 
-      <div id="report-bar" class="report-bar hidden">
-        <span class="report-bar-label">오류가 해결되지 않나요?</span>
-        <button id="copy-report-btn" class="btn-mini" type="button">리포트 복사</button>
-      </div>
-
       <section id="clipped-section" class="clipped-section hidden" aria-label="잘린 GIF 처리">
         <p class="clipped-title">잘린 GIF를 어떻게 내보낼까요?</p>
         <ul id="clipped-list" class="issues-list"></ul>
       </section>
 
-      <section id="warnings-section" class="warnings-section hidden" aria-label="참고 안내">
-        <button
-          id="warnings-toggle-btn"
-          class="warnings-toggle"
-          type="button"
-          aria-expanded="false"
-          aria-controls="warnings-content"
-        >
-          <span class="preview-toggle-left">
-            <svg id="warnings-chevron" class="preview-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
-              <path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>참고 안내</span>
+      <div id="report-bar" class="report-bar hidden">
+        <div class="report-row">
+          <input
+            id="report-note"
+            class="report-note"
+            type="text"
+            maxlength="300"
+            placeholder="어떤 점이 이상한가요?"
+            aria-label="문제 설명 (선택)"
+          />
+          <span class="tooltip-anchor">
+            <button id="save-report-btn" class="btn-mini" type="button" aria-describedby="report-tooltip">
+              리포트용 JSON 저장
+            </button>
+            <span id="report-tooltip" class="tooltip" role="tooltip">
+              레이어 배치와 분할 결과를 파일로 저장합니다. 이름은 가리고 이미지는 담지 않습니다. 저장한 파일을
+              플러그인 페이지의 지원 연락처로 보내 주세요.
+            </span>
           </span>
-          <span id="warnings-count" class="count-pill">0</span>
-        </button>
-        <div id="warnings-content" class="warnings-content hidden">
-          <ul id="warnings-list" class="issues-list"></ul>
         </div>
-      </section>
+        <p id="report-status" class="report-status" role="status"></p>
+      </div>
 
       <!-- Native Figma "> Preview" Disclosure -->
       <section id="preview-section" class="preview-section hidden">

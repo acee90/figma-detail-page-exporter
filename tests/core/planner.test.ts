@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import type { GifInspectionResult } from '../../src/core/gif';
 import {
   buildExportPlan,
-  computeGifSourceCrop,
   getVerifiedMaxJpegHeight,
   type GifPlacementInput,
 } from '../../src/core/planner';
@@ -81,11 +80,11 @@ function makeCandidate(overrides: Partial<GifPlacementInput> = {}): GifPlacement
             bottom: localBottom,
           }
         : overrides.visibleBox,
-    cropTransform: overrides.cropTransform ?? null,
     clipMode: overrides.clipMode,
     hasMultipleImageFills: overrides.hasMultipleImageFills ?? false,
     hasVisibleFillAboveGif: overrides.hasVisibleFillAboveGif ?? false,
     scaleMode: overrides.scaleMode ?? 'FILL',
+    imageTransform: overrides.imageTransform ?? null,
     hasImageRotationOrFilters: overrides.hasImageRotationOrFilters ?? false,
     hasUnsupportedImageStroke: overrides.hasUnsupportedImageStroke ?? false,
     occludingLayerNames: overrides.occludingLayerNames ?? [],
@@ -118,6 +117,7 @@ describe('buildExportPlan', () => {
         bottom: 5000,
         warnings: [],
         autoSplitByLimit: false,
+        cutKind: null,
       },
     ]);
   });
@@ -199,7 +199,7 @@ describe('buildExportPlan', () => {
 
     expect(scaledPlan.canExport).toBe(true);
     expect(scaledPlan.warnings.some((w) => w.code === 'gif-size-mismatch')).toBe(true);
-    expect(scaledPlan.warnings.some((w) => w.code === 'gif-crop-mode')).toBe(true);
+    expect(scaledPlan.warnings.some((w) => w.code === 'gif-crop-mode')).toBe(false);
     expect(scaledPlan.warnings.some((w) => w.code === 'gif-fractional-vertical-rounded')).toBe(true);
     expect(scaledPlan.items[1]?.top).toBe(200);
     expect(scaledPlan.items[1]?.bottom).toBe(631);
@@ -316,7 +316,7 @@ describe('buildExportPlan', () => {
     expect(p1.canExport).toBe(true);
     expect(p1.warnings.some((w) => w.code === 'gif-transparent')).toBe(true);
     const gifItem = p1.items.find((i) => i.kind === 'gif');
-    expect(gifItem && gifItem.kind === 'gif' ? gifItem.hasTransparency : false).toBe(true);
+    expect(gifItem && gifItem.kind === 'gif' ? gifItem.needsBackground : false).toBe(true);
 
     const p2 = buildExportPlan({
       frameName: 'read-fail',
@@ -332,37 +332,37 @@ describe('buildExportPlan', () => {
 
   it('splits long static spans at effectiveLimit and switches to 3-digit numbering at 100+ files', () => {
     const verified = getVerifiedMaxJpegHeight(860);
-    expect(verified).toBe(16000);
+    expect(verified).toBe(30000);
 
-    // 1) Auto-split when user maxStaticHeight is null and static span > 16,000
+    // 1) Auto-split when user maxStaticHeight is null and static span > 30,000
     const autoSplitPlan = buildExportPlan({
       frameName: 'long-auto',
       frameWidth: 860,
-      frameHeight: 35000,
+      frameHeight: 60000,
       isRootAxisAligned: true,
-      gifCandidates: [makeCandidate({ localTop: 20000, localBottom: 20480 })],
+      gifCandidates: [makeCandidate({ localTop: 34000, localBottom: 34480 })],
       maxStaticHeight: null,
     });
     expect(autoSplitPlan.canExport).toBe(true);
     expect(autoSplitPlan.autoSplitOccurred).toBe(true);
     expect(autoSplitPlan.items.map((i) => ({ f: i.filename, k: i.kind, h: i.height }))).toEqual([
-      { f: 'export-01.jpg', k: 'jpeg', h: 16000 },
+      { f: 'export-01.jpg', k: 'jpeg', h: 30000 },
       { f: 'export-02.jpg', k: 'jpeg', h: 4000 },
       { f: 'export-03.gif', k: 'gif', h: 480 },
-      { f: 'export-04.jpg', k: 'jpeg', h: 14520 },
+      { f: 'export-04.jpg', k: 'jpeg', h: 25520 },
     ]);
 
     // 2) User maxStaticHeight larger than verified limit is capped with warning
     const cappedPlan = buildExportPlan({
       frameName: 'capped',
       frameWidth: 860,
-      frameHeight: 20000,
+      frameHeight: 40000,
       isRootAxisAligned: true,
       gifCandidates: [],
-      maxStaticHeight: 25000,
+      maxStaticHeight: 35000,
     });
     expect(cappedPlan.canExport).toBe(true);
-    expect(cappedPlan.effectiveMaxJpegHeight).toBe(16000);
+    expect(cappedPlan.effectiveMaxJpegHeight).toBe(30000);
     expect(cappedPlan.warnings.some((w) => w.code === 'max-static-height-capped')).toBe(true);
 
     // 3) 99 -> 100 files digit padding transition
@@ -483,7 +483,7 @@ describe('GIFs clipped by ancestors', () => {
   it('ignores sub-pixel clipping without cropping', () => {
     const plan = planWith({ visibleBox: box(4000, 4479.5) });
     expect(plan.canExport).toBe(true);
-    expect(plan.items[1]).toMatchObject({ kind: 'gif', top: 4000, bottom: 4480, sourceCrop: null });
+    expect(plan.items[1]).toMatchObject({ kind: 'gif', top: 4000, bottom: 4480, outputHeight: 480, imageMatrix: null });
     expect(plan.clippedGifs).toEqual([]);
   });
 
@@ -496,8 +496,9 @@ describe('GIFs clipped by ancestors', () => {
       ['jpeg', 4400, 12000],
     ]);
     expect(plan.items[1]).toMatchObject({
-      sourceCrop: { x: 0, y: 30, width: 860, height: 370 },
-      hasTransparency: false,
+      outputHeight: 370,
+      imageMatrix: [860, 0, 0, 480, 0, -30],
+      needsBackground: false,
     });
     expect(plan.warnings.map((w) => w.code)).toContain('gif-clipped-vertically');
   });
@@ -508,8 +509,8 @@ describe('GIFs clipped by ancestors', () => {
     expect(plan.items[1]).toMatchObject({
       top: 4030,
       bottom: 4400,
-      sourceCrop: { x: 0, y: 0, width: 860, height: 480 },
-      gifFrameHeight: 480,
+      outputHeight: 480,
+      imageMatrix: null,
       sliceOffsetY: 30,
     });
     expect(plan.clippedGifs).toMatchObject([
@@ -528,25 +529,26 @@ describe('GIFs clipped by ancestors', () => {
     expect(plan.items.map((i) => i.kind)).toEqual(['jpeg']);
   });
 
-  it('maps FILL, FIT and CROP fills back to GIF pixels', () => {
-    const visible = box(0, 100, 0, 200);
-    // FILL: 200x200 GIF in a 200x120 layer is centre-cropped by 40 px at each end.
-    expect(computeGifSourceCrop(box(0, 120, 0, 200), visible, 200, 200, 'FILL', null)).toEqual({
-      x: 0, y: 40, width: 200, height: 100,
+  it('keeps the fill position when a cropped GIF is also clipped', () => {
+    const plan = planWith({
+      visibleBox: box(4100, 4480),
+      scaleMode: 'CROP',
+      imageTransform: [[1, 0, 0], [0, 0.5, 0.25]],
     });
-    // FIT: a 200x100 GIF in a 200x200 layer is letterboxed by 50 px.
-    expect(computeGifSourceCrop(box(0, 200, 0, 200), visible, 200, 100, 'FIT', null)).toEqual({
-      x: 0, y: -50, width: 200, height: 100,
+    // 이미지는 레이어의 2배 높이로 -240부터 그려지고, 위 100px이 더 가려진다.
+    expect(plan.items[1]).toMatchObject({
+      outputHeight: 380,
+      imageMatrix: [860, 0, 0, 960, 0, -340],
+      needsBackground: false,
     });
-    expect(
-      computeGifSourceCrop(box(0, 200, 0, 200), visible, 400, 400, 'CROP', {
-        scaleX: 0.5, scaleY: 0.5, offsetX: 0.25, offsetY: 0.1,
-      }),
-    ).toEqual({ x: 100, y: 40, width: 200, height: 100 });
   });
 
-  it('blocks a clipped CROP fill whose transform is unsupported', () => {
-    const plan = planWith({ visibleBox: box(4000, 4400), scaleMode: 'CROP' });
-    expect(plan.errors.map((e) => e.code)).toEqual(['gif-clipped-by-ancestor']);
+  it('needs a background when a clipped FIT GIF shows its letterbox', () => {
+    const plan = planWith({
+      localBottom: 4680, visibleBox: box(4000, 4400), scaleMode: 'FIT', gifInspection: okGif(860, 480),
+    });
+    expect(plan.items[1]).toMatchObject({
+      outputHeight: 400, imageMatrix: [860, 0, 0, 480, 0, 100], needsBackground: true,
+    });
   });
 });
