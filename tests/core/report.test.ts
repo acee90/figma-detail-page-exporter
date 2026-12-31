@@ -91,13 +91,14 @@ describe('buildBugReport', () => {
     const report = buildBugReport({
       ...base,
       selection: selection({
-        fills: [fill('1:1:0', 'PNG')],
+        fills: [fill('1:1:0', 'PNG'), fill('3:3:0', 'VIDEO')],
         layers: [
           { id: '2:2', type: 'FRAME', depth: 1, left: 0, top: 0, right: 860, bottom: 480, fills: ['VIDEO'] },
         ],
       }),
     });
     expect(report).toContain('RECTANGLE 1:1:0 Y 100~200 | not-gif PNG');
+    expect(report).toContain('RECTANGLE 3:3:0 Y 100~200 | video-no-source');
     expect(report).toContain('FRAME 2:2 Y 0~480 | video-unsupported');
     expect(report).not.toContain('비밀 프레임');
   });

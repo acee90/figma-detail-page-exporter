@@ -27,9 +27,10 @@ Figma 기본 Export처럼 익숙하게 쓰면서 GIF 구간까지 자동으로 �
 ## Capabilities and Constraints
 
 - GIF 레이어 감지와 위아래 자동 분할, 정적 구간 최대 높이 분할, Figma에 보이는 대로(Fill·Fit·Crop) GIF 자르기와 리사이즈, 투명 GIF와 위 레이어 합성, 순번 ZIP 저장.
+- 영상(MP4) 구간 위아래 분할. 사용자가 원본 MP4를 지정하면 GIF(15fps)로 변환하고, 지정하지 않으면 멈춘 이미지로 내보낸다. Figma가 영상 원본을 플러그인에 주지 않아 자동으로 가져올 수 없다.
 - 배율 0.5x~4x, 정적 포맷 JPEG/PNG.
 - 내보내기는 모두 로컬에서 처리한다. 플러그인은 외부로 아무것도 전송하지 않는다. 제보용 JSON에는 이름과 이미지를 담지 않는다.
-- 영상(MP4) 구간 분할, MP4→GIF 변환, JPG 품질 조절과 용량 안내는 아직 없다(GitHub 이슈 #1~#3).
+- JPG 품질 조절과 용량 안내는 아직 없다(GitHub 이슈 #3).
 
 ## Brand Commitments
 

@@ -557,9 +557,12 @@ function makeColorBox(items: ColorBucket[]): ColorBox {
  * Quantizes an RGBA frame into up to 256 RGB colors using median-cut on a 5-5-5 histogram
  * and returns the 256-entry palette (768 bytes) + pixel index array.
  */
-function quantizeFrame(
+export function quantizeFrame(
   rgba: Uint8ClampedArray,
   pixelCount: number,
+  maxColors = 256,
+  /** 1인 픽셀은 색을 세지 않고 maxColors 번호(투명)로 남긴다. */
+  skip?: Uint8Array,
 ): { palette: Uint8Array; indices: Uint8Array } {
   const hist = new Uint32Array(32768);
   const sumR = new Uint32Array(32768);
@@ -567,6 +570,7 @@ function quantizeFrame(
   const sumB = new Uint32Array(32768);
 
   for (let i = 0; i < pixelCount; i += 1) {
+    if (skip?.[i]) continue;
     const p = i * 4;
     const r = rgba[p] ?? 0;
     const g = rgba[p + 1] ?? 0;
@@ -595,7 +599,7 @@ function quantizeFrame(
   const palette = new Uint8Array(256 * 3);
   const lut = new Uint8Array(32768);
 
-  if (buckets.length <= 256) {
+  if (buckets.length <= maxColors) {
     for (let i = 0; i < buckets.length; i += 1) {
       const bucket = buckets[i]!;
       palette[i * 3] = bucket.r;
@@ -606,7 +610,7 @@ function quantizeFrame(
   } else {
     const boxes: ColorBox[] = [makeColorBox(buckets)];
 
-    while (boxes.length < 256) {
+    while (boxes.length < maxColors) {
       let bestIdx = -1;
       let bestScore = -1;
 
@@ -673,6 +677,10 @@ function quantizeFrame(
 
   const indices = new Uint8Array(pixelCount);
   for (let i = 0; i < pixelCount; i += 1) {
+    if (skip?.[i]) {
+      indices[i] = maxColors;
+      continue;
+    }
     const p = i * 4;
     const key = (((rgba[p] ?? 0) >> 3) << 10) | (((rgba[p + 1] ?? 0) >> 3) << 5) | ((rgba[p + 2] ?? 0) >> 3);
     indices[i] = lut[key] ?? 0;
@@ -681,8 +689,9 @@ function quantizeFrame(
   return { palette, indices };
 }
 
-class ByteWriter {
+export class ByteWriter {
   private chunks: Uint8Array[] = [];
+  private flushed = 0;
   private buf = new Uint8Array(65536);
   private pos = 0;
 
@@ -710,6 +719,7 @@ class ByteWriter {
       this.flushChunk();
       if (data.length >= this.buf.length) {
         this.chunks.push(new Uint8Array(data));
+        this.flushed += data.length;
         return;
       }
     }
@@ -717,9 +727,14 @@ class ByteWriter {
     this.pos += data.length;
   }
 
+  get length(): number {
+    return this.flushed + this.pos;
+  }
+
   private flushChunk(): void {
     if (this.pos > 0) {
       this.chunks.push(this.buf.subarray(0, this.pos));
+      this.flushed += this.pos;
       this.buf = new Uint8Array(65536);
       this.pos = 0;
     }
@@ -741,7 +756,7 @@ class ByteWriter {
   }
 }
 
-function writeLzwEncoded(writer: ByteWriter, indices: Uint8Array, minCodeSize = 8): void {
+export function writeLzwEncoded(writer: ByteWriter, indices: Uint8Array, minCodeSize = 8): void {
   const clearCode = 1 << minCodeSize;
   const eoiCode = clearCode + 1;
 
@@ -844,7 +859,7 @@ function writeLzwEncoded(writer: ByteWriter, indices: Uint8Array, minCodeSize = 
   writer.writeByte(0x00); // Block terminator
 }
 
-function writeGifHeader(
+export function writeGifHeader(
   writer: ByteWriter,
   width: number,
   height: number,

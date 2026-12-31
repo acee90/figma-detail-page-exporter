@@ -1,6 +1,7 @@
 export * from './cutPoints';
 export * from './gif';
 export * from './gifResize';
+export * from './videoGif';
 export * from './imagePlacement';
 export * from './jpeg';
 export * from './motion';

@@ -2,6 +2,7 @@ import {
   buildExportPlan,
   buildStoreZipParts,
   drawRgbaFrame,
+  encodeVideoGif,
   crc32,
   getActionableWarnings,
   getExportGuide,
@@ -31,7 +32,15 @@ import {
   type StaticExportFormat,
   type StoreZipEntry,
   type UiToMainMessage,
+  type VideoStillInput,
 } from '../core';
+import {
+  createVideoFrameReader,
+  isVideoFile,
+  readVideoSource,
+  videoAsInspection,
+  type VideoSource,
+} from './video';
 
 const appEl = document.getElementById('app') as HTMLElement;
 const gifModePill = document.getElementById('gif-mode-pill') as HTMLSpanElement;
@@ -100,7 +109,9 @@ interface ManualGifMatch {
   sourceKey: string;
   imageHash: string;
   fileName: string;
+  /** 영상이면 비어 있고 video를 쓴다. */
   bytes: Uint8Array;
+  video: VideoSource | null;
   inspection: GifInspectionResult;
   confirmed: boolean;
 }
@@ -124,6 +135,8 @@ let activeJobId: string | null = null;
 let activeJobPlan: ExportPlan | null = null;
 let activeJobEntries = new Map<number, StoreZipEntry>();
 let activeJobTotalBytes = 0;
+/** false면 아직 UI에서만 변환 중이라 main에 취소를 맡길 수 없다. */
+let mainExportStarted = false;
 let readyZipUrl: string | null = null;
 let readyZipFilename = 'export.zip';
 let exportNotice: { tone: 'ok' | 'warn' | 'err'; text: string } | null = null;
@@ -276,7 +289,8 @@ function collectManualSummary() {
     sourceKey: m.sourceKey,
     imageHash: m.imageHash,
     fileName: m.fileName,
-    byteLength: m.bytes.byteLength,
+    byteLength: m.video?.blob.size ?? m.bytes.byteLength,
+    videoDuration: m.video?.duration ?? null,
     confirmed: m.confirmed,
     inspection: m.inspection,
   }));
@@ -425,6 +439,7 @@ function computePlanForCurrentReport(): ExportPlan | null {
 
   const gifCandidates: GifPlacementInput[] = [];
   const unconfirmedManualSourceKeys: string[] = [];
+  const videoStills: VideoStillInput[] = [];
 
   for (const fill of report.fills) {
     const manual = manualMatches.get(fill.sourceKey);
@@ -434,6 +449,14 @@ function computePlanForCurrentReport(): ExportPlan | null {
       fill.readError !== null;
 
     if (!shouldIncludeAsGif) {
+      if (fill.detectedFormat === 'VIDEO') {
+        videoStills.push({
+          sourceKey: fill.sourceKey,
+          nodeId: fill.nodeId,
+          nodeName: fill.nodeName,
+          visibleBox: fill.visibleBox,
+        });
+      }
       continue;
     }
 
@@ -484,6 +507,7 @@ function computePlanForCurrentReport(): ExportPlan | null {
     gifCandidates,
     motionLayers: report.motionLayers,
     isRootAnimated: report.isRootAnimated,
+    videoStills,
     unsupportedImageStrokeNodes: report.unsupportedImageStrokeNodes,
     maxStaticHeight: readMaxStaticHeightOption(),
     cutGuides: report.cutGuides,
@@ -654,7 +678,7 @@ function renderFillRow(fill: AnalyzedImageFill): HTMLLIElement {
   manualBtn.type = 'button';
   manualBtn.className = 'btn-mini';
   manualBtn.disabled = uiPhase === 'preparing';
-  manualBtn.textContent = manual ? '변경' : 'GIF 지정';
+  manualBtn.textContent = manual ? '변경' : fill.detectedFormat === 'VIDEO' ? 'MP4 지정' : 'GIF 지정';
   manualBtn.addEventListener('click', () => {
     openManualGifPicker(fill.sourceKey);
   });
@@ -809,7 +833,7 @@ function renderAll(): void {
         const pickBtn = document.createElement('button');
         pickBtn.type = 'button';
         pickBtn.className = 'btn-mini';
-        pickBtn.textContent = '로컬 GIF 지정';
+        pickBtn.textContent = issue.code === 'video-needs-source' ? '원본 MP4 지정' : '로컬 GIF 지정';
         const targetKey = issue.sourceKey;
         pickBtn.addEventListener('click', () => {
           openManualGifPicker(targetKey);
@@ -879,6 +903,43 @@ function renderAll(): void {
   requestAutoResize();
 }
 
+class JobStoppedError extends Error {}
+
+/** 직접 지정한 영상을 출력 크기의 GIF로 바꾼다. 작업이 취소되면 JobStoppedError를 던진다. */
+async function convertVideo(
+  source: VideoSource,
+  item: Extract<ExportPlanItem, { kind: 'gif' }>,
+  outputWidth: number,
+  jobId: string,
+  layers: { backgroundRgba?: Uint8ClampedArray; overlayRgba?: Uint8ClampedArray } = {},
+): Promise<Uint8Array> {
+  const reader = await createVideoFrameReader(
+    source,
+    outputWidth,
+    item.outputHeight,
+    item.imageMatrix,
+  );
+  try {
+    const bytes = await encodeVideoGif({
+      width: outputWidth,
+      height: item.outputHeight,
+      duration: source.duration,
+      getFrame: reader.getFrame,
+      ...layers,
+      maxBytes: MAX_ZIP_TOTAL_BYTES - activeJobTotalBytes,
+      onProgress: async (frameIdx, totalFrames) => {
+        if (activeJobId !== jobId) throw new JobStoppedError();
+        progressLabel.textContent = `영상을 GIF로 변환: ${item.filename} (${frameIdx}/${totalFrames})`;
+        await yieldFrame();
+      },
+    });
+    recordDebugLog('video-converted', { filename: item.filename, bytes: bytes.byteLength });
+    return bytes;
+  } finally {
+    reader.close();
+  }
+}
+
 async function startExportJob(): Promise<void> {
   const report = currentReport;
   const plan = currentPlan;
@@ -897,6 +958,7 @@ async function startExportJob(): Promise<void> {
   const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   activeJobId = jobId;
   activeJobPlan = plan;
+  mainExportStarted = false;
   readyZipFilename = plan.zipFilename;
   uiPhase = 'preparing';
   exportNotice = null;
@@ -940,19 +1002,24 @@ async function startExportJob(): Promise<void> {
       }
 
       try {
-        const resized = await resizeGifBytesAsync(manual.bytes, plan.outputWidth, {
-          targetHeight: item.outputHeight,
-          imageMatrix: item.imageMatrix,
-          resizeFrame: frameResizer,
-          onProgress: async (frameIdx, totalFrames) => {
-            progressLabel.textContent = `GIF 크기 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
-            await yieldFrame();
-          },
-        });
+        const outputBytes = manual.video
+          ? await convertVideo(manual.video, item, plan.outputWidth, jobId)
+          : (
+              await resizeGifBytesAsync(manual.bytes, plan.outputWidth, {
+                targetHeight: item.outputHeight,
+                imageMatrix: item.imageMatrix,
+                resizeFrame: frameResizer,
+                onProgress: async (frameIdx, totalFrames) => {
+                  if (activeJobId !== jobId) throw new JobStoppedError();
+                  progressLabel.textContent = `GIF 크기 맞춤: ${item.filename} (${frameIdx}/${totalFrames})`;
+                  await yieldFrame();
+                },
+              })
+            ).bytes;
         if (activeJobId !== jobId) {
           return;
         }
-        activeJobTotalBytes += resized.bytes.byteLength;
+        activeJobTotalBytes += outputBytes.byteLength;
         if (activeJobTotalBytes > MAX_ZIP_TOTAL_BYTES) {
           resetExportState({
             tone: 'err',
@@ -963,13 +1030,14 @@ async function startExportJob(): Promise<void> {
         }
         activeJobEntries.set(item.index, {
           name: item.filename,
-          data: resized.bytes,
-          crc32: crc32(resized.bytes),
+          data: outputBytes,
+          crc32: crc32(outputBytes),
         });
       } catch (err) {
+        if (err instanceof JobStoppedError || activeJobId !== jobId) return;
         resetExportState({
           tone: 'err',
-          text: `GIF 리사이즈 오류(${item.filename}): ${err instanceof Error ? err.message : String(err)}`,
+          text: `GIF 변환 오류(${item.filename}): ${err instanceof Error ? err.message : String(err)}`,
         }, errorStack(err));
         renderAll();
         return;
@@ -1008,6 +1076,7 @@ async function startExportJob(): Promise<void> {
         },
   );
 
+  mainExportStarted = true;
   postToMain({
     type: 'start-export',
     jobId,
@@ -1040,6 +1109,7 @@ async function handleExportItemReady(
         throw new Error(`분할 목록에서 ${msg.filename}을 찾을 수 없습니다.`);
       }
       let sourceGifBytes = msg.bytes;
+      let sourceVideo: VideoSource | null = null;
       if (sourceGifBytes.byteLength === 0) {
         if (planItem.sourceKind === 'manual') {
           const manual = manualMatches.get(planItem.sourceKey);
@@ -1047,6 +1117,7 @@ async function handleExportItemReady(
             throw new Error(`직접 지정된 GIF(${msg.filename}) 데이터를 찾을 수 없습니다.`);
           }
           sourceGifBytes = manual.bytes;
+          sourceVideo = manual.video;
         }
       }
 
@@ -1069,11 +1140,20 @@ async function handleExportItemReady(
         }
       }
 
-      const frameResizer = createCanvasFrameResizer();
-      const resized = await resizeGifBytesAsync(sourceGifBytes, plan.outputWidth, {
+      const resized = sourceVideo
+        ? {
+            bytes: await convertVideo(sourceVideo, planItem, plan.outputWidth, jobId, {
+              backgroundRgba: bgDecoded?.rgba,
+              overlayRgba: overlayDecoded?.rgba,
+            }),
+            resized: false,
+            width: plan.outputWidth,
+            height: outH,
+          }
+        : await resizeGifBytesAsync(sourceGifBytes, plan.outputWidth, {
         targetHeight: outH,
         imageMatrix: planItem.imageMatrix,
-        resizeFrame: frameResizer,
+        resizeFrame: createCanvasFrameResizer(),
         backgroundRgba: bgDecoded?.rgba,
         overlayRgba: overlayDecoded?.rgba,
         overlayWidth: overlayDecoded?.width,
@@ -1098,6 +1178,7 @@ async function handleExportItemReady(
         });
       }
     } catch (err) {
+      if (err instanceof JobStoppedError || activeJobId !== jobId) return;
       postToMain({ type: 'cancel-export', jobId });
       cancelExportBtn.disabled = false;
       resetExportState({
@@ -1206,6 +1287,12 @@ exportBtn.addEventListener('click', () => {
 cancelExportBtn.addEventListener('click', () => {
   if (!activeJobId) return;
   const cancellingId = activeJobId;
+  if (!mainExportStarted) {
+    recordDebugLog('export-cancelled', { jobId: cancellingId });
+    resetExportState({ tone: 'warn', text: '내보내기를 취소했습니다.' });
+    renderAll();
+    return;
+  }
   progressLabel.textContent = '취소하는 중...';
   cancelExportBtn.disabled = true;
   postToMain({ type: 'cancel-export', jobId: cancellingId });
@@ -1283,9 +1370,27 @@ manualGifFileInput.addEventListener('change', async () => {
   const fill = currentReport.fills.find((f) => f.sourceKey === targetKey);
   if (!fill) return;
 
-  const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  const inspection = inspectGifBytes(bytes);
+  let bytes: Uint8Array = new Uint8Array(0);
+  let video: VideoSource | null = null;
+  let inspection: GifInspectionResult;
+  if (isVideoFile(file)) {
+    try {
+      video = await readVideoSource(file);
+    } catch (err) {
+      exportNotice = {
+        tone: 'err',
+        text: `${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+      };
+      recordDebugLog('manual-video-failed', { type: file.type, message: String(err) });
+      renderAll();
+      return;
+    }
+    inspection = videoAsInspection(video);
+  } else {
+    bytes = new Uint8Array(await file.arrayBuffer());
+    inspection = inspectGifBytes(bytes);
+  }
+  exportNotice = null;
   recordDebugLog('manual-gif-selected', {
     sourceKey: targetKey,
     fileName: file.name,
@@ -1297,6 +1402,7 @@ manualGifFileInput.addEventListener('change', async () => {
     imageHash: fill.imageHash,
     fileName: file.name,
     bytes,
+    video,
     inspection,
     confirmed: false,
   });
