@@ -48,6 +48,9 @@ const maxHeightInput = document.getElementById('max-height-input') as HTMLInputE
 const limitHelper = document.getElementById('limit-helper') as HTMLParagraphElement;
 
 const manualFillsSection = document.getElementById('manual-fills-section') as HTMLDivElement;
+const fillsToggleBtn = document.getElementById('fills-toggle-btn') as HTMLButtonElement;
+const fillsChevron = document.getElementById('fills-chevron') as unknown as SVGSVGElement;
+const fillsContent = document.getElementById('fills-content') as HTMLDivElement;
 const fillsCount = document.getElementById('fills-count') as HTMLSpanElement;
 const fillsList = document.getElementById('fills-list') as HTMLUListElement;
 
@@ -128,6 +131,7 @@ let pendingManualTargetKey: string | null = null;
 let activeDebugBlobUrl: string | null = null;
 let settingsOpen = false;
 let previewOpen = false;
+let manualFillsOpen = false;
 let lastRequestedHeight = 0;
 
 const manualMatches = new Map<string, ManualGifMatch>();
@@ -857,6 +861,9 @@ function renderAll(): void {
   // Manual fills inside settings panel
   if (report.fills.length > 0) {
     manualFillsSection.classList.remove('hidden');
+    fillsToggleBtn.setAttribute('aria-expanded', String(manualFillsOpen));
+    fillsChevron.classList.toggle('is-open', manualFillsOpen);
+    fillsContent.classList.toggle('hidden', !manualFillsOpen);
     fillsCount.textContent = String(report.fills.length);
     fillsList.replaceChildren();
     for (const fill of report.fills) {
@@ -1150,6 +1157,11 @@ previewToggleBtn.addEventListener('click', () => {
   renderAll();
 });
 
+fillsToggleBtn.addEventListener('click', () => {
+  manualFillsOpen = !manualFillsOpen;
+  renderAll();
+});
+
 scaleSelect.addEventListener('change', () => {
   if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
@@ -1277,7 +1289,9 @@ manualGifFileInput.addEventListener('change', async () => {
     confirmed: false,
   });
 
+  // 고른 파일의 ‘적용 확인’이 바로 보이도록 펼친다.
   settingsOpen = true;
+  manualFillsOpen = true;
   if (uiPhase === 'ready-to-download') {
     resetExportState();
   }

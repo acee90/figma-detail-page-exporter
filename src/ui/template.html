@@ -110,11 +110,25 @@
 
         <div id="manual-fills-section" class="manual-fills-section hidden">
           <div class="setting-divider"></div>
-          <div class="sub-header">
-            <span>GIF 수동 지정</span>
+          <button
+            id="fills-toggle-btn"
+            class="preview-toggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="fills-content"
+          >
+            <span class="preview-toggle-left">
+              <svg id="fills-chevron" class="preview-chevron" width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+                <path d="M2.5 1.5L5.5 4L2.5 6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>GIF 수동 지정</span>
+            </span>
             <span id="fills-count" class="count-pill">0</span>
+          </button>
+          <div id="fills-content" class="fills-content hidden">
+            <p class="help-text">GIF를 자동으로 읽지 못했을 때만 원본 파일을 직접 지정하세요.</p>
+            <ul id="fills-list" class="fills-list"></ul>
           </div>
-          <ul id="fills-list" class="fills-list"></ul>
         </div>
 
         <div class="setting-divider"></div>
