@@ -394,7 +394,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”에 지정한 GIF가 맞는지 세부 옵션(⋯)에서 ‘적용 확인’을 체크하세요.`,
+        `“${candidate.nodeName}”에 지정한 GIF가 맞는지 세부 옵션(⋯)의 ‘GIF 수동 지정’에서 ‘적용 확인’을 체크하세요.`,
       );
     }
 
