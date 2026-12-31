@@ -2,6 +2,7 @@ import {
   isGifSignature,
   type ExportJobRequestItem,
   type MainToUiMessage,
+  type SavedSettings,
   type SelectionReport,
   type UiToMainMessage,
 } from '../core';
@@ -29,6 +30,22 @@ function errorDetails(err: unknown): { message: string; stack?: string } {
 
 function postError(err: unknown): void {
   postToUi({ type: 'error', ...errorDetails(err) });
+}
+
+const SETTINGS_KEY = 'settings';
+
+async function loadSettings(): Promise<void> {
+  try {
+    const saved = (await figma.clientStorage.getAsync(SETTINGS_KEY)) as Partial<SavedSettings> | undefined;
+    if (typeof saved?.maxHeightEnabled === 'boolean' && typeof saved.maxHeight === 'string') {
+      postToUi({
+        type: 'settings-loaded',
+        settings: { maxHeightEnabled: saved.maxHeightEnabled, maxHeight: saved.maxHeight },
+      });
+    }
+  } catch {
+    // 저장된 설정을 읽지 못해도 기본값으로 계속 쓸 수 있다.
+  }
 }
 
 let activeAnalysisId = 0;
@@ -139,6 +156,7 @@ function makeNonOkReport(
     mixedFillNodeNames: [],
     unsupportedImageStrokeNodes: [],
     layers: [],
+    cutGuides: { sectionEdges: [], content: [] },
     stale: false,
     cleanedTempNodes: cleanedOrphanCount,
   };
@@ -231,6 +249,7 @@ async function analyzeSelection(): Promise<void> {
     mixedFillNodeNames: sceneAnalysis.mixedFillNodeNames,
     unsupportedImageStrokeNodes: sceneAnalysis.unsupportedImageStrokeNodes,
     layers: sceneAnalysis.layers,
+    cutGuides: sceneAnalysis.cutGuides,
     stale: false,
     cleanedTempNodes: cleanedOrphanCount,
   };
@@ -493,7 +512,11 @@ figma.ui.onmessage = async (rawMsg: unknown) => {
     switch (msg.type) {
       case 'ready':
         postToUi({ type: 'env-info', editorType: figma.editorType, apiVersion: figma.apiVersion });
+        await loadSettings();
         await analyzeSelection();
+        break;
+      case 'save-settings':
+        await figma.clientStorage.setAsync(SETTINGS_KEY, msg.settings).catch(() => undefined);
         break;
       case 'analyze-selection':
         await analyzeSelection();

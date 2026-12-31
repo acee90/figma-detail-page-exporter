@@ -1,3 +1,4 @@
+import type { CutGuides } from './cutPoints';
 import type { GifInspectionResult } from './gif';
 import type { ImageTransform } from './imagePlacement';
 import type { GifSourceKind, LocalBox, StaticExportFormat } from './planner';
@@ -70,8 +71,16 @@ export interface SelectionReport {
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
   layers: LayerOutline[];
+  cutGuides: CutGuides;
   stale: boolean;
   cleanedTempNodes: number;
+}
+
+/** 다음에 열 때도 유지하는 옵션 */
+export interface SavedSettings {
+  maxHeightEnabled: boolean;
+  /** 입력 칸의 값 그대로 */
+  maxHeight: string;
 }
 
 export type ExportJobRequestItem =
@@ -105,6 +114,7 @@ export type UiToMainMessage =
   | { type: 'create-t01-fixtures' }
   | { type: 'request-image-bytes'; imageHash: string; nodeName: string }
   | { type: 'focus-node'; nodeId: string }
+  | { type: 'save-settings'; settings: SavedSettings }
   | { type: 'resize-ui'; width: number; height: number }
   | {
       type: 'start-export';
@@ -122,6 +132,7 @@ export type UiToMainMessage =
   | { type: 'cancel-export'; jobId: string };
 
 export type MainToUiMessage =
+  | { type: 'settings-loaded'; settings: SavedSettings }
   | { type: 'analysis-started' }
   | { type: 'selection-report'; report: SelectionReport }
   | { type: 'analysis-stale'; frameId: string; reason: string }

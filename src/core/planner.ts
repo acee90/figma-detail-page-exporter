@@ -1,11 +1,16 @@
+import { findCutPoint, type CutGuides, type CutKind } from './cutPoints';
 import type { GifInspectionResult, GifTransparencyIssue } from './gif';
 import { computeImagePlacement, type ImageMatrix, type ImageTransform } from './imagePlacement';
 import { sanitizeZipFilename } from './zip';
 
 export const COORD_EPSILON = 1e-4;
 export const MAX_FRAME_WIDTH = 16_000;
-export const MAX_VERIFIED_JPEG_HEIGHT = 16_000;
-export const MAX_JPEG_PIXEL_AREA = 32_000_000;
+/**
+ * Figma 126 데스크톱에서 출력 크기와 픽셀을 확인한 범위(3440×30000까지).
+ * 32,768 px를 넘기면 Figma가 오류 없이 이미지를 축소하므로 그 위로 올리면 안 된다.
+ */
+export const MAX_VERIFIED_JPEG_HEIGHT = 30_000;
+export const MAX_JPEG_PIXEL_AREA = 103_200_000;
 export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
 export type GifSourceKind = 'auto' | 'manual';
@@ -93,6 +98,8 @@ export type ExportPlanItem =
       bottom: number;
       warnings: string[];
       autoSplitByLimit: boolean;
+      /** 최대 높이 때문에 아래쪽을 잘랐을 때, 그 위치를 고른 이유 */
+      cutKind: CutKind | null;
     }
   | {
       kind: 'gif';
@@ -131,6 +138,8 @@ export interface ExportPlanInput {
   gifCandidates: readonly GifPlacementInput[];
   unsupportedImageStrokeNodes?: readonly string[];
   maxStaticHeight: number | null;
+  /** 없으면 한도에서 그대로 자른다. */
+  cutGuides?: CutGuides;
   verifiedMaxJpegHeight?: number;
   unconfirmedManualSourceKeys?: readonly string[];
   scale?: number;
@@ -752,7 +761,11 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
 
     let pos = start;
     while (pos < end) {
-      const chunkEnd = Math.min(pos + effectiveMaxJpegHeight, end);
+      const cut =
+        end - pos > effectiveMaxJpegHeight
+          ? findCutPoint(pos, effectiveMaxJpegHeight, input.cutGuides)
+          : null;
+      const chunkEnd = cut?.y ?? end;
       const chunkWarnings: string[] = [];
       if (hitVerifiedLimit) {
         chunkWarnings.push(
@@ -767,6 +780,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         bottom: chunkEnd,
         warnings: chunkWarnings,
         autoSplitByLimit: hitVerifiedLimit,
+        cutKind: cut?.kind ?? null,
       });
       pos = chunkEnd;
     }

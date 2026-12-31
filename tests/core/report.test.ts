@@ -82,7 +82,7 @@ describe('buildBugReport', () => {
     ];
     const report = buildBugReport({ ...base, plan, lastExport: { plan, files } });
     expect(report).toContain(
-      'export-01.jpg Y 0~2000 | user-max-height 2000 | 레이어 기준 860×2000 / 실제 860×2000"',
+      'export-01.jpg Y 0~2000 | user-max-height 2000 at limit | 레이어 기준 860×2000 / 실제 860×2000"',
     );
     expect(report).toContain('frame-end | 레이어 기준 860×500 / 실제 860×499 ⚠ 크기 다름');
   });
