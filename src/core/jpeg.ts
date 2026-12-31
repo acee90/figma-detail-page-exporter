@@ -106,3 +106,16 @@ export function readJpegDimensions(bytes: Uint8Array): JpegDimensions | null {
 
   return null;
 }
+
+/**
+ * Reads pixel dimensions from PNG, JPEG or GIF bytes.
+ */
+export function readImageDimensions(bytes: Uint8Array): JpegDimensions | null {
+  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return {
+      width: (bytes[6] ?? 0) | ((bytes[7] ?? 0) << 8),
+      height: (bytes[8] ?? 0) | ((bytes[9] ?? 0) << 8),
+    };
+  }
+  return readPngDimensions(bytes) ?? readJpegDimensions(bytes);
+}

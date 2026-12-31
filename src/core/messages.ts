@@ -1,5 +1,6 @@
 import type { GifInspectionResult } from './gif';
-import type { FillCropTransform, GifSourceKind, LocalBox, StaticExportFormat } from './planner';
+import type { ImageTransform } from './imagePlacement';
+import type { GifSourceKind, LocalBox, StaticExportFormat } from './planner';
 
 export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
 
@@ -11,6 +12,8 @@ export interface AnalyzedImageFill {
   fillIndex: number;
   imageHash: string;
   scaleMode: string;
+  /** CROP일 때만 있다. 레이어 좌표를 이미지 좌표로 옮긴다. */
+  imageTransform: ImageTransform | null;
   layerWidth: number;
   layerHeight: number;
   localLeft: number;
@@ -26,7 +29,6 @@ export interface AnalyzedImageFill {
   hasUnsupportedBlendOrOpacity: boolean;
   hasMaskIssue: boolean;
   visibleBox: LocalBox | null;
-  cropTransform: FillCropTransform | null;
   hasMultipleImageFills: boolean;
   hasVisibleFillAboveGif: boolean;
   hasImageRotationOrFilters: boolean;
@@ -36,6 +38,18 @@ export interface AnalyzedImageFill {
   detectedFormat: DetectedImageFormat | null;
   gifInspection: GifInspectionResult | null;
   readError: string | null;
+}
+
+/** 이름을 뺀 레이어 배치 요약(버그 리포트용). 좌표는 루트 프레임 기준이다. */
+export interface LayerOutline {
+  id: string;
+  type: string;
+  depth: number;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  fills: string[];
 }
 
 export interface SelectionReport {
@@ -55,6 +69,7 @@ export interface SelectionReport {
   fills: AnalyzedImageFill[];
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
+  layers: LayerOutline[];
   stale: boolean;
   cleanedTempNodes: number;
 }
@@ -81,7 +96,7 @@ export type ExportJobRequestItem =
       top: number;
       bottom: number;
       hasOverlay: boolean;
-      hasTransparency: boolean;
+      needsBackground: boolean;
     };
 
 export type UiToMainMessage =
@@ -107,6 +122,7 @@ export type UiToMainMessage =
   | { type: 'cancel-export'; jobId: string };
 
 export type MainToUiMessage =
+  | { type: 'analysis-started' }
   | { type: 'selection-report'; report: SelectionReport }
   | { type: 'analysis-stale'; frameId: string; reason: string }
   | {
@@ -150,5 +166,7 @@ export type MainToUiMessage =
       message: string;
       filename?: string;
       stale?: boolean;
+      stack?: string;
     }
-  | { type: 'error'; message: string };
+  | { type: 'env-info'; editorType: string; apiVersion: string }
+  | { type: 'error'; message: string; stack?: string };

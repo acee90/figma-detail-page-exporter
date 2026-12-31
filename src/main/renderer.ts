@@ -145,6 +145,10 @@ export async function createJpegRenderSession(
     const clone = root.type === 'COMPONENT' ? root.createInstance() : root.clone();
     clone.setPluginData(TEMP_PLUGIN_DATA_KEY, jobId);
     knownTempNodeIds.add(clone.id);
+    // 삭제 이벤트는 내보내기가 끝난 뒤 id만 담겨 도착하므로, 자식까지 기억해야 사용자의 변경과 구분된다.
+    for (const node of clone.findAll()) {
+      knownTempNodeIds.add(node.id);
+    }
     wrapper.appendChild(clone);
     clone.x = 0;
     clone.y = 0;
@@ -314,6 +318,19 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
         }
       };
 
+      // GIF 아래에 깔린 단색 등은 투명한 부분이나 여백으로 비쳐 보이므로 남긴다.
+      const removeImageFills = (node: SceneNode): void => {
+        if (!('fills' in node) || node.fills === figma.mixed) {
+          hideNode(node);
+          return;
+        }
+        const prevFills = node.fills;
+        restorers.push(() => {
+          node.fills = prevFills;
+        });
+        node.fills = prevFills.filter((paint) => paint.type !== 'IMAGE');
+      };
+
       const prevWrapperFills = wrapper.fills;
       restorers.push(() => {
         wrapper.fills = prevWrapperFills;
@@ -328,7 +345,11 @@ function getChildrenInPaintOrder(node: ChildrenMixin): readonly SceneNode[] {
 
           const walkPaintOrder = (node: SceneNode): void => {
             if (node.id === target.id) {
-              hideNode(node);
+              if (mode === 'background') {
+                removeImageFills(node);
+              } else {
+                hideNode(node);
+              }
               seenTarget = true;
               return;
             }
