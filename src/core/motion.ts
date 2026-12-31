@@ -73,6 +73,26 @@ function measureY(binding: unknown): { base: number; min: number; max: number } 
   return { base, min, max };
 }
 
+/**
+ * Lowest/highest Y offset from the resting position. Translation keyframes are offsets even on SET tracks,
+ * while `baseValue` may hold the layer's position in its parent, so the two must not be subtracted.
+ */
+function measureMoveY(binding: unknown): { min: number; max: number } {
+  let min = 0;
+  let max = 0;
+  if (hasMotionKeyframes(binding)) {
+    for (const track of (binding as MotionBinding).tracks) {
+      for (const keyframe of track.keyframes) {
+        const v = readAxisY(keyframe.value?.value);
+        if (v === null) continue;
+        min = Math.min(min, v);
+        max = Math.max(max, v);
+      }
+    }
+  }
+  return { min, max };
+}
+
 /** Grows a layer's resting box vertically to cover its translation, scale, resize and rotation. */
 export function expandBoxByMotion(box: LocalBox, animations: MotionBindings): LocalBox {
   let { top, bottom } = box;
@@ -100,11 +120,9 @@ export function expandBoxByMotion(box: LocalBox, animations: MotionBindings): Lo
   }
 
   for (const key of ['TRANSLATION_Y', 'TRANSLATION_XY']) {
-    const move = measureY(animations[key]);
-    if (move) {
-      top += move.min - move.base;
-      bottom += move.max - move.base;
-    }
+    const move = measureMoveY(animations[key]);
+    top += move.min;
+    bottom += move.max;
   }
 
   return { left: box.left, top, right: box.right, bottom };

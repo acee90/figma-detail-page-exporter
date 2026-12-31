@@ -40,12 +40,17 @@ describe('hasMotionKeyframes', () => {
 
 describe('expandBoxByMotion', () => {
   it('covers vertical movement for SET and OFFSET tracks', () => {
-    expect(expandBoxByMotion(box(100, 200), { TRANSLATION_Y: binding(50, [90, 50]) })).toEqual(
+    expect(expandBoxByMotion(box(100, 200), { TRANSLATION_Y: binding(0, [40, 0]) })).toEqual(
       box(100, 240),
     );
     expect(
       expandBoxByMotion(box(100, 200), { TRANSLATION_XY: binding({ x: 0, y: 0 }, [{ x: 9, y: -30 }], 'OFFSET') }),
     ).toEqual(box(70, 200));
+  });
+
+  it('reads translation keyframes as offsets even when the base value is the layer position', () => {
+    // 실제 파일: baseValue는 부모 안의 위치(515), 키프레임은 제자리 기준 이동량(-52)이었다.
+    expect(expandBoxByMotion(box(515, 589), { TRANSLATION_Y: binding(515, [-52]) })).toEqual(box(463, 589));
   });
 
   it('covers scaling and leaves the box alone for opacity', () => {

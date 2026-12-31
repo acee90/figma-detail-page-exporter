@@ -4,7 +4,7 @@ import type { ImageTransform } from './imagePlacement';
 import type { MotionLayer } from './motion';
 import type { GifSourceKind, LocalBox, StaticExportFormat } from './planner';
 
-export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'UNKNOWN';
+export type DetectedImageFormat = 'GIF' | 'PNG' | 'JPEG' | 'VIDEO' | 'UNKNOWN';
 
 export interface AnalyzedImageFill {
   sourceKey: string;
@@ -12,6 +12,7 @@ export interface AnalyzedImageFill {
   nodeName: string;
   nodeType: string;
   fillIndex: number;
+  /** 영상이면 videoHash */
   imageHash: string;
   scaleMode: string;
   /** CROP일 때만 있다. 레이어 좌표를 이미지 좌표로 옮긴다. */

@@ -44,6 +44,7 @@ interface CollectedFillCandidate {
   nodeType: string;
   fillIndex: number;
   imageHash: string;
+  isVideo: boolean;
   scaleMode: string;
   imageTransform: ImageTransform | null;
   layerWidth: number;
@@ -346,7 +347,7 @@ function hasUnsupportedOpacityOrBlend(node: SceneNode): boolean {
   return false;
 }
 
-function hasImageRotationOrFilterValues(paint: ImagePaint): boolean {
+function hasImageRotationOrFilterValues(paint: ImagePaint | VideoPaint): boolean {
   if (typeof paint.rotation === 'number' && Math.abs(paint.rotation) > COORD_EPSILON) {
     return true;
   }
@@ -586,7 +587,10 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
         const visibleImageFillIndices: number[] = [];
         for (let i = 0; i < fills.length; i += 1) {
           const paint = fills[i];
-          if (isPaintVisible(paint) && paint?.type === 'IMAGE' && paint.imageHash) {
+          if (
+            isPaintVisible(paint) &&
+            ((paint?.type === 'IMAGE' && paint.imageHash) || paint?.type === 'VIDEO')
+          ) {
             visibleImageFillIndices.push(i);
           }
         }
@@ -621,7 +625,9 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
             node.strokes.some((stroke) => isPaintVisible(stroke) && stroke.type === 'IMAGE');
 
           for (const fillIndex of visibleImageFillIndices) {
-            const paint = fills[fillIndex] as ImagePaint;
+            const paint = fills[fillIndex] as ImagePaint | VideoPaint;
+            const isVideo = paint.type === 'VIDEO';
+            const cropTransform = isVideo ? paint.videoTransform : paint.imageTransform;
             let hasVisibleFillAboveGif = false;
             for (let above = fillIndex + 1; above < fills.length; above += 1) {
               if (isPaintVisible(fills[above])) {
@@ -637,10 +643,10 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
               nodeName: node.name,
               nodeType: node.type,
               fillIndex,
-              imageHash: paint.imageHash ?? '',
+              imageHash: (isVideo ? paint.videoHash : paint.imageHash) ?? '',
+              isVideo,
               scaleMode: paint.scaleMode,
-              imageTransform:
-                paint.scaleMode === 'CROP' && paint.imageTransform ? paint.imageTransform : null,
+              imageTransform: paint.scaleMode === 'CROP' && cropTransform ? cropTransform : null,
               layerWidth: node.width,
               layerHeight: node.height,
               localBox,
@@ -680,7 +686,8 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
 
   const uniqueHashes = Array.from(
     new Set([
-      ...candidates.map((c) => c.imageHash),
+      // 영상은 Figma가 원본 바이트를 주지 않는다. 사용자가 원본 파일을 지정한다.
+      ...candidates.filter((c) => !c.isVideo).map((c) => c.imageHash),
       ...imageStrokeCandidates.map((s) => s.imageHash),
     ].filter((h) => h.length > 0)),
   );
@@ -733,7 +740,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
   }
 
   const fills: AnalyzedImageFill[] = candidates.map((c) => {
-    const info = cache.get(c.imageHash);
+    const info = c.isVideo ? undefined : cache.get(c.imageHash);
     const occludingNames: string[] = [];
     const seenOccluding = new Set<string>();
 
@@ -785,7 +792,7 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
       hasUnsupportedImageStroke: c.hasUnsupportedImageStroke,
       occludingLayerNames: occludingNames,
       byteLength: info?.byteLength ?? null,
-      detectedFormat: info?.detectedFormat ?? null,
+      detectedFormat: c.isVideo ? 'VIDEO' : (info?.detectedFormat ?? null),
       gifInspection: info?.gifInspection ?? null,
       readError: info?.readError ?? null,
     };
@@ -858,6 +865,13 @@ export function computeFrameSnapshotHash(root: ExportRootNode): string {
         mix(p.scaleMode);
         mixNum(p.rotation ?? 0);
         for (const v of (p.imageTransform ?? []).flat()) {
+          mixNum(v);
+        }
+      } else if (p.type === 'VIDEO') {
+        mix(p.videoHash ?? 'null');
+        mix(p.scaleMode);
+        mixNum(p.rotation ?? 0);
+        for (const v of (p.videoTransform ?? []).flat()) {
           mixNum(v);
         }
       }

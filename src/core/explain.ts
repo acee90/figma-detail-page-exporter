@@ -25,6 +25,8 @@ export function explainCuts(plan: ExportPlan, files: readonly ExportedFile[]): s
       reason = `gif-layer ${item.sourceKey} (원본 ${item.gifWidth}×${item.gifHeight}, ${item.sourceKind}${item.hasOverlay ? ', overlay' : ''}${item.needsBackground ? ', background' : ''})`;
     } else if (!next) {
       reason = 'frame-end';
+    } else if (item.cutKind === 'video') {
+      reason = 'video-edge';
     } else if (next.kind === 'gif') {
       reason = `before-gif ${next.sourceKey}`;
     } else {
@@ -65,6 +67,7 @@ export function explainUnsplitMedia(
     let reason: string;
     if (codes.length > 0) reason = `blocked ${codes.join(', ')}`;
     else if (fill.readError !== null) reason = 'read-error';
+    else if (fill.detectedFormat === 'VIDEO') reason = 'video-no-source';
     else if (fill.detectedFormat !== 'GIF') reason = `not-gif ${fill.detectedFormat ?? 'UNKNOWN'}`;
     else if (!fill.visibleBox) reason = 'fully-clipped';
     else if (!splitGifs) reason = 'split-gifs-off';
@@ -76,7 +79,8 @@ export function explainUnsplitMedia(
 
   for (const layer of selection.layers) {
     let reason: string | null = null;
-    if (layer.fills.includes('VIDEO')) reason = 'video-unsupported';
+    const isListed = selection.fills.some((f) => f.nodeId === layer.id);
+    if (layer.fills.includes('VIDEO') && !isListed) reason = 'video-unsupported';
     else if (layer.fills.includes('MIXED')) reason = 'mixed-fills-skipped';
     else if (layer.depth === 0 && layer.fills.includes('IMAGE')) reason = 'root-fill-skipped';
     if (reason) lines.push(`${layer.type} ${layer.id} ${range(layer.top, layer.bottom)} | ${reason}`);

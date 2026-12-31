@@ -106,7 +106,7 @@ export type ExportPlanItem =
       warnings: string[];
       autoSplitByLimit: boolean;
       /** 최대 높이 때문에 아래쪽을 잘랐을 때, 그 위치를 고른 이유 */
-      cutKind: CutKind | null;
+      cutKind: CutKind | 'video' | null;
     }
   | {
       kind: 'gif';
@@ -137,6 +137,14 @@ export type ExportPlanItem =
       imageMatrix: ImageMatrix | null;
     };
 
+/** 원본 파일이 없어 정지 이미지로 내보내는 영상 레이어 */
+export interface VideoStillInput {
+  sourceKey: string;
+  nodeId: string;
+  nodeName: string;
+  visibleBox: LocalBox | null;
+}
+
 export interface ExportPlanInput {
   frameName: string;
   frameWidth: number;
@@ -145,6 +153,7 @@ export interface ExportPlanInput {
   gifCandidates: readonly GifPlacementInput[];
   motionLayers?: readonly MotionLayer[];
   isRootAnimated?: boolean;
+  videoStills?: readonly VideoStillInput[];
   unsupportedImageStrokeNodes?: readonly string[];
   maxStaticHeight: number | null;
   /** 없으면 한도에서 그대로 자른다. */
@@ -275,6 +284,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     nodeName: string | null,
     sourceKey: string | null,
     message: string,
+    canManualMatch = false,
   ): void => {
     warnings.push({
       severity: 'warning',
@@ -283,6 +293,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       nodeName,
       sourceKey,
       message,
+      ...(canManualMatch ? { canManualMatch: true } : {}),
     });
   };
 
@@ -412,7 +423,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
         candidate.nodeId,
         candidate.nodeName,
         candidate.sourceKey,
-        `“${candidate.nodeName}”에 지정한 GIF가 맞는지 세부 옵션(⋯)의 ‘GIF 수동 지정’에서 ‘적용 확인’을 체크하세요.`,
+        `“${candidate.nodeName}”에 지정한 파일이 맞는지 세부 옵션(⋯)의 ‘GIF·MP4 직접 지정’에서 ‘적용 확인’을 체크하세요.`,
       );
     }
 
@@ -713,6 +724,29 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     }
   }
 
+  // 원본이 없는 영상도 위아래를 잘라 두면 그 파일만 GIF로 바꿔 올릴 수 있다.
+  const videoCutYs = new Set<number>();
+  for (const video of splitGifs ? (input.videoStills ?? []) : []) {
+    const box = video.visibleBox;
+    if (!box || Math.round(box.bottom) <= Math.round(box.top)) continue;
+    const isFullWidth =
+      box.left <= 0.5 + COORD_EPSILON && box.right >= frameWidth - 0.5 - COORD_EPSILON;
+    if (isFullWidth) {
+      videoCutYs.add(Math.round(box.top));
+      videoCutYs.add(Math.round(box.bottom));
+    }
+    pushWarning(
+      'video-needs-source',
+      video.nodeId,
+      video.nodeName,
+      video.sourceKey,
+      isFullWidth
+        ? `“${video.nodeName}” 영상은 멈춘 이미지로 나옵니다. GIF로 내보내려면 원본 MP4를 지정하세요.`
+        : `“${video.nodeName}” 영상은 프레임보다 좁아 멈춘 이미지로 나옵니다. GIF로 내보내려면 좌우 폭을 프레임에 맞추세요.`,
+      isFullWidth,
+    );
+  }
+
   validGifs.sort((a, b) => (a.top !== b.top ? a.top - b.top : a.bottom - b.bottom));
 
   for (let i = 1; i < validGifs.length; i += 1) {
@@ -785,6 +819,14 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
 
   const pushStaticSpan = (start: number, end: number): void => {
     if (end <= start) {
+      return;
+    }
+    const videoCut = Math.min(...[...videoCutYs].filter((y) => y > start && y < end));
+    if (Number.isFinite(videoCut)) {
+      pushStaticSpan(start, videoCut);
+      const last = rawItems[rawItems.length - 1];
+      if (last?.kind === 'jpeg') last.cutKind = 'video';
+      pushStaticSpan(videoCut, end);
       return;
     }
     const spanHeight = end - start;

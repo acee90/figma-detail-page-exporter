@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { GifInspectionResult } from '../../src/core/gif';
 import {
   buildExportPlan,
+  getActionableWarnings,
   getVerifiedMaxJpegHeight,
   type GifPlacementInput,
 } from '../../src/core/planner';
@@ -550,5 +551,46 @@ describe('GIFs clipped by ancestors', () => {
     expect(plan.items[1]).toMatchObject({
       outputHeight: 400, imageMatrix: [860, 0, 0, 480, 0, 100], needsBackground: true,
     });
+  });
+});
+
+describe('videos without a source file', () => {
+  const video = (box: { left: number; top: number; right: number; bottom: number }) => ({
+    sourceKey: 'v:0',
+    nodeId: 'v',
+    nodeName: '영상',
+    visibleBox: box,
+  });
+  const base = { frameName: 'f', frameWidth: 860, frameHeight: 3000, isRootAxisAligned: true, gifCandidates: [], maxStaticHeight: null };
+
+  it('cuts above and below a full-width video and asks for the original', () => {
+    const plan = buildExportPlan({
+      ...base,
+      videoStills: [video({ left: 0, top: 1000, right: 860, bottom: 1504 })],
+    });
+    expect(plan.canExport).toBe(true);
+    expect(plan.items.map((i) => [i.kind, i.top, i.bottom])).toEqual([
+      ['jpeg', 0, 1000],
+      ['jpeg', 1000, 1504],
+      ['jpeg', 1504, 3000],
+    ]);
+    const [warning] = getActionableWarnings(plan);
+    expect(warning).toMatchObject({ code: 'video-needs-source', sourceKey: 'v:0', canManualMatch: true });
+  });
+
+  it('does not cut around a narrow video, and leaves the plan alone when splitting is off', () => {
+    const narrow = buildExportPlan({
+      ...base,
+      videoStills: [video({ left: 100, top: 1000, right: 500, bottom: 1504 })],
+    });
+    expect(narrow.items).toHaveLength(1);
+    expect(getActionableWarnings(narrow)[0]?.canManualMatch).toBeUndefined();
+    const off = buildExportPlan({
+      ...base,
+      splitGifs: false,
+      videoStills: [video({ left: 0, top: 1000, right: 860, bottom: 1504 })],
+    });
+    expect(off.items).toHaveLength(1);
+    expect(getActionableWarnings(off)).toHaveLength(0);
   });
 });
