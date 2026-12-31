@@ -117,6 +117,7 @@ describe('buildExportPlan', () => {
         bottom: 5000,
         warnings: [],
         autoSplitByLimit: false,
+        cutKind: null,
       },
     ]);
   });
@@ -331,37 +332,37 @@ describe('buildExportPlan', () => {
 
   it('splits long static spans at effectiveLimit and switches to 3-digit numbering at 100+ files', () => {
     const verified = getVerifiedMaxJpegHeight(860);
-    expect(verified).toBe(16000);
+    expect(verified).toBe(30000);
 
-    // 1) Auto-split when user maxStaticHeight is null and static span > 16,000
+    // 1) Auto-split when user maxStaticHeight is null and static span > 30,000
     const autoSplitPlan = buildExportPlan({
       frameName: 'long-auto',
       frameWidth: 860,
-      frameHeight: 35000,
+      frameHeight: 60000,
       isRootAxisAligned: true,
-      gifCandidates: [makeCandidate({ localTop: 20000, localBottom: 20480 })],
+      gifCandidates: [makeCandidate({ localTop: 34000, localBottom: 34480 })],
       maxStaticHeight: null,
     });
     expect(autoSplitPlan.canExport).toBe(true);
     expect(autoSplitPlan.autoSplitOccurred).toBe(true);
     expect(autoSplitPlan.items.map((i) => ({ f: i.filename, k: i.kind, h: i.height }))).toEqual([
-      { f: 'export-01.jpg', k: 'jpeg', h: 16000 },
+      { f: 'export-01.jpg', k: 'jpeg', h: 30000 },
       { f: 'export-02.jpg', k: 'jpeg', h: 4000 },
       { f: 'export-03.gif', k: 'gif', h: 480 },
-      { f: 'export-04.jpg', k: 'jpeg', h: 14520 },
+      { f: 'export-04.jpg', k: 'jpeg', h: 25520 },
     ]);
 
     // 2) User maxStaticHeight larger than verified limit is capped with warning
     const cappedPlan = buildExportPlan({
       frameName: 'capped',
       frameWidth: 860,
-      frameHeight: 20000,
+      frameHeight: 40000,
       isRootAxisAligned: true,
       gifCandidates: [],
-      maxStaticHeight: 25000,
+      maxStaticHeight: 35000,
     });
     expect(cappedPlan.canExport).toBe(true);
-    expect(cappedPlan.effectiveMaxJpegHeight).toBe(16000);
+    expect(cappedPlan.effectiveMaxJpegHeight).toBe(30000);
     expect(cappedPlan.warnings.some((w) => w.code === 'max-static-height-capped')).toBe(true);
 
     // 3) 99 -> 100 files digit padding transition

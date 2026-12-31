@@ -4,6 +4,7 @@ import {
   isGifSignature,
   type AnalyzedImageFill,
   type DetectedImageFormat,
+  type CutGuides,
   type LayerOutline,
   type GifInspectionResult,
   type ImageTransform,
@@ -14,6 +15,9 @@ import { isTempExportNode, type ExportRootNode } from './renderer';
 const IMAGE_READ_CONCURRENCY = 4;
 const MAX_OUTLINE_LAYERS = 400;
 const OUTLINE_DEPTH = 2;
+/** 섹션 경계로 볼 컨테이너의 최대 깊이와 최소 폭 비율 */
+const SECTION_DEPTH = 3;
+const FULL_WIDTH_RATIO = 0.9;
 
 type Matrix2x3 = readonly [readonly [number, number, number], readonly [number, number, number]];
 
@@ -60,6 +64,7 @@ export interface FrameSceneAnalysis {
   mixedFillNodeNames: string[];
   unsupportedImageStrokeNodes: string[];
   layers: LayerOutline[];
+  cutGuides: CutGuides;
 }
 
 function invertTransform(t: Transform): Matrix2x3 | null {
@@ -419,6 +424,8 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
   const imageStrokeCandidates: Array<{ nodeName: string; imageHash: string }> = [];
   const paintEntries: PaintOrderEntry[] = [];
   const layers: LayerOutline[] = [];
+  const sectionEdges = new Map<string, { y: number; depth: number }>();
+  const contentSpans = new Map<string, readonly [number, number]>();
   let paintCounter = 0;
 
   function walk(
@@ -454,6 +461,26 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
     const { box: localBox, axisAligned: nodeAxisAligned } = getNodeLocalBox(rootInverse, node);
 
     const fillTypes = visibleFillTypes(node);
+    const isContainer = 'children' in node;
+    const isFullWidth = localBox.right - localBox.left >= root.width * FULL_WIDTH_RATIO;
+    if (!isRoot && isContainer && isFullWidth && ancestors.length <= SECTION_DEPTH) {
+      for (const y of [localBox.top, localBox.bottom]) {
+        const key = `${Math.round(y)}:${ancestors.length}`;
+        sectionEdges.set(key, { y: Math.round(y), depth: ancestors.length });
+      }
+    }
+    if (!isRoot && nodePaintsVisiblePixels(node)) {
+      // 폭을 채우는 단색·그라디언트 배경은 어디서 잘라도 끊겨 보이지 않는다.
+      const isPlainBackground =
+        isFullWidth &&
+        (isContainer || node.type === 'RECTANGLE') &&
+        fillTypes.every((t) => t === 'SOLID' || t.startsWith('GRADIENT'));
+      const span = isPlainBackground ? null : computeClippedRenderBox(rootInverse, node, clipBoxes);
+      if (span && span.bottom > span.top) {
+        const pair = [Math.round(span.top * 100) / 100, Math.round(span.bottom * 100) / 100] as const;
+        contentSpans.set(pair.join(':'), pair);
+      }
+    }
     const hasMedia = fillTypes.some((t) => t === 'IMAGE' || t === 'VIDEO' || t === 'MIXED');
     if ((hasMedia || ancestors.length <= OUTLINE_DEPTH) && layers.length < MAX_OUTLINE_LAYERS) {
       layers.push({
@@ -695,6 +722,10 @@ export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameScen
     mixedFillNodeNames,
     unsupportedImageStrokeNodes: Array.from(unsupportedImageStrokeNodeSet),
     layers,
+    cutGuides: {
+      sectionEdges: [...sectionEdges.values()],
+      content: [...contentSpans.values()],
+    },
   };
 }
 

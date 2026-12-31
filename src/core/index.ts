@@ -1,3 +1,4 @@
+export * from './cutPoints';
 export * from './gif';
 export * from './gifResize';
 export * from './imagePlacement';

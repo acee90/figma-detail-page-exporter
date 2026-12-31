@@ -484,6 +484,7 @@ function computePlanForCurrentReport(): ExportPlan | null {
     gifCandidates,
     unsupportedImageStrokeNodes: report.unsupportedImageStrokeNodes,
     maxStaticHeight: readMaxStaticHeightOption(),
+    cutGuides: report.cutGuides,
     unconfirmedManualSourceKeys,
     scale: readScaleOption(),
     staticFormat: readStaticFormatOption(),
@@ -753,8 +754,8 @@ function renderAll(): void {
     const requested = readMaxStaticHeightOption();
     limitHelper.textContent = requested !== null
       ? requested > verifiedLimit
-        ? `입력값이 최대치를 넘어 ${verifiedLimit.toLocaleString('en-US')} px로 나눕니다.`
-        : `정적 구간을 입력 높이 단위로 분할합니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
+        ? `한 장은 최대 ${verifiedLimit.toLocaleString('en-US')} px까지 가능해 그 안에서 나눕니다.`
+        : `입력 높이를 넘지 않게 섹션 경계에서 나눕니다 (최대 ${verifiedLimit.toLocaleString('en-US')} px).`
       : `필요할 때만 켜세요 (현재 폭 자동 상한 ${verifiedLimit.toLocaleString('en-US')} px).`;
   } else {
     limitHelper.textContent = '선택한 배율의 출력 폭이 최대 한도(16,000 px)를 초과합니다.';
@@ -1177,12 +1178,21 @@ splitGifsCheckbox.addEventListener('change', () => {
   renderAll();
 });
 
+function saveSettings(): void {
+  postToMain({
+    type: 'save-settings',
+    settings: { maxHeightEnabled: maxHeightEnabled.checked, maxHeight: maxHeightInput.value },
+  });
+}
+
 maxHeightEnabled.addEventListener('change', () => {
+  saveSettings();
   if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
 
 maxHeightInput.addEventListener('input', () => {
+  saveSettings();
   if (uiPhase === 'ready-to-download') resetExportState();
   renderAll();
 });
@@ -1318,6 +1328,12 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (!msg) return;
 
   switch (msg.type) {
+    case 'settings-loaded':
+      maxHeightEnabled.checked = msg.settings.maxHeightEnabled;
+      maxHeightInput.value = msg.settings.maxHeight;
+      renderAll();
+      break;
+
     case 'analysis-started':
       analysisState = 'loading';
       renderAll();

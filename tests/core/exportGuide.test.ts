@@ -26,6 +26,7 @@ function report(patch: Partial<SelectionReport> = {}): SelectionReport {
     mixedFillNodeNames: [],
     unsupportedImageStrokeNodes: [],
     layers: [],
+    cutGuides: { sectionEdges: [], content: [] },
     stale: false,
     cleanedTempNodes: 0,
     ...patch,

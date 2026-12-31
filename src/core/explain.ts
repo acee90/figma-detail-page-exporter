@@ -30,7 +30,7 @@ export function explainCuts(plan: ExportPlan, files: readonly ExportedFile[]): s
     } else {
       const byUser =
         plan.userMaxStaticHeight !== null && plan.userMaxStaticHeight <= plan.verifiedMaxJpegHeight;
-      reason = `${byUser ? 'user-max-height' : 'renderer-max-height'} ${plan.effectiveMaxJpegHeight}`;
+      reason = `${byUser ? 'user-max-height' : 'renderer-max-height'} ${plan.effectiveMaxJpegHeight} at ${item.cutKind ?? 'unknown'}`;
     }
 
     const expectedHeight =

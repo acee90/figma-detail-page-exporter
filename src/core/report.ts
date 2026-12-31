@@ -88,7 +88,10 @@ export function redactNames<T>(value: T): T {
 
 /** GIF 프레임 목록은 수백 개일 수 있어 앞부분만 남긴다. */
 function compactReplacer(key: string, value: unknown): unknown {
-  return key === 'frames' && Array.isArray(value) ? value.slice(0, 3) : value;
+  if (key === 'frames' && Array.isArray(value)) return value.slice(0, 3);
+  // 숫자 쌍이 수천 개일 수 있어 한 줄로 줄인다.
+  if (key === 'cutGuides') return JSON.stringify(value);
+  return value;
 }
 
 /**
