@@ -23,6 +23,8 @@ function report(patch: Partial<SelectionReport> = {}): SelectionReport {
     hasFractionalCanvasOrigin: false,
     isRootAxisAligned: true,
     fills: [],
+    motionLayers: [],
+    isRootAnimated: false,
     mixedFillNodeNames: [],
     unsupportedImageStrokeNodes: [],
     layers: [],

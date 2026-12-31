@@ -1,5 +1,7 @@
 import {
   COORD_EPSILON,
+  expandBoxByMotion,
+  hasMotionKeyframes,
   inspectGifBytes,
   isGifSignature,
   type AnalyzedImageFill,
@@ -9,6 +11,8 @@ import {
   type GifInspectionResult,
   type ImageTransform,
   type LocalBox,
+  type MotionBindings,
+  type MotionLayer,
 } from '../core';
 import { isTempExportNode, type ExportRootNode } from './renderer';
 
@@ -18,6 +22,9 @@ const OUTLINE_DEPTH = 2;
 /** 섹션 경계로 볼 컨테이너의 최대 깊이와 최소 폭 비율 */
 const SECTION_DEPTH = 3;
 const FULL_WIDTH_RATIO = 0.9;
+
+/** Sections taller than this are cut down to the animated area to keep the GIF small. */
+const MAX_MOTION_SECTION_HEIGHT = 2160;
 
 type Matrix2x3 = readonly [readonly [number, number, number], readonly [number, number, number]];
 
@@ -418,6 +425,71 @@ function computeClippedRenderBox(
   return clipBox(rectToLocalBox(rootInverse, node.absoluteRenderBounds), clipBoxes);
 }
 
+/** Returns a node's Motion keyframes, or null when it has none or this Figma version lacks the beta API. */
+export function readMotion(node: SceneNode): MotionBindings | null {
+  try {
+    const animations: unknown = node.animations;
+    return hasMotionKeyframes(animations) ? (animations as MotionBindings) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Finds layers animated on the Motion timeline. Unlike the image walk, this keeps layers at 0% opacity,
+ * because fade-in animations usually rest there.
+ */
+export function collectMotionLayers(root: ExportRootNode): MotionLayer[] {
+  const rootInverse = invertTransform(root.absoluteTransform);
+  const layers: MotionLayer[] = [];
+
+  function walk(node: SceneNode, clips: readonly LocalBox[], section: LocalBox | null): void {
+    if (isTempExportNode(node) || !node.visible) {
+      return;
+    }
+    const { box } = getNodeLocalBox(rootInverse, node);
+    const visibleBox = clipBox(box, clips);
+    const isSection =
+      visibleBox !== null &&
+      visibleBox.left <= 0.5 + COORD_EPSILON &&
+      visibleBox.right >= root.width - 0.5 - COORD_EPSILON &&
+      visibleBox.bottom - visibleBox.top <= MAX_MOTION_SECTION_HEIGHT;
+    const nextSection = isSection ? visibleBox : section;
+
+    const motion = readMotion(node);
+    if (motion) {
+      const renderBounds = 'absoluteRenderBounds' in node ? node.absoluteRenderBounds : null;
+      const restBox = renderBounds ? rectToLocalBox(rootInverse, renderBounds) : box;
+      const motionBox = clipBox(expandBoxByMotion(restBox, motion), clips);
+      if (motionBox) {
+        layers.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          motionBox,
+          sectionBox: nextSection,
+        });
+      }
+    }
+
+    if ('children' in node) {
+      const nextClips =
+        'clipsContent' in node && node.clipsContent
+          ? [...clips, motion ? expandBoxByMotion(box, motion) : box]
+          : clips;
+      for (const child of node.children) {
+        walk(child, nextClips, nextSection);
+      }
+    }
+  }
+
+  // Slices never extend past the frame's sides, so off-frame layers cannot add rows.
+  const frameBox: LocalBox = { left: -Infinity, top: 0, right: Infinity, bottom: root.height };
+  for (const child of root.children) {
+    walk(child, [frameBox], null);
+  }
+  return layers;
+}
+
 export async function analyzeFrameScene(root: ExportRootNode): Promise<FrameSceneAnalysis> {
   const isRootAxisAligned = isAxisAlignedPositiveScale(root.absoluteTransform);
   const rootInverse = invertTransform(root.absoluteTransform);
@@ -813,6 +885,8 @@ export function computeFrameSnapshotHash(root: ExportRootNode): string {
         }
       }
     }
+    const motion = readMotion(node);
+    if (motion) mix(JSON.stringify(motion));
     if ('clipsContent' in node) mix(String(node.clipsContent));
     if ('isMask' in node) mix(String(node.isMask));
     if ('itemReverseZIndex' in node) mix(String(node.itemReverseZIndex));

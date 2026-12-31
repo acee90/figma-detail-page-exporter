@@ -1,6 +1,12 @@
 import { findCutPoint, type CutGuides, type CutKind } from './cutPoints';
 import type { GifInspectionResult, GifTransparencyIssue } from './gif';
 import { computeImagePlacement, type ImageMatrix, type ImageTransform } from './imagePlacement';
+import {
+  buildMotionIntervals,
+  MOTION_GIF_MAX_HEIGHT,
+  MOTION_GIF_MAX_WIDTH,
+  type MotionLayer,
+} from './motion';
 import { sanitizeZipFilename } from './zip';
 
 export const COORD_EPSILON = 1e-4;
@@ -13,7 +19,8 @@ export const MAX_VERIFIED_JPEG_HEIGHT = 30_000;
 export const MAX_JPEG_PIXEL_AREA = 103_200_000;
 export const MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 
-export type GifSourceKind = 'auto' | 'manual';
+/** 'motion' slices have no source file: Figma renders their Motion timeline to a GIF. */
+export type GifSourceKind = 'auto' | 'manual' | 'motion';
 export type StaticExportFormat = 'JPG' | 'PNG';
 
 /** Clip boundaries within this distance of the layer edge are treated as rounding noise. */
@@ -136,6 +143,8 @@ export interface ExportPlanInput {
   frameHeight: number;
   isRootAxisAligned: boolean;
   gifCandidates: readonly GifPlacementInput[];
+  motionLayers?: readonly MotionLayer[];
+  isRootAnimated?: boolean;
   unsupportedImageStrokeNodes?: readonly string[];
   maxStaticHeight: number | null;
   /** 없으면 한도에서 그대로 자른다. */
@@ -720,6 +729,31 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     }
   }
 
+  if (splitGifs && input.isRootAnimated) {
+    pushWarning(
+      'motion-root-animated',
+      null,
+      input.frameName,
+      null,
+      '선택한 프레임 자체에 적용된 Figma Motion 애니메이션은 제외하고 내보냅니다. 안쪽 레이어의 애니메이션만 GIF로 만듭니다.',
+    );
+  }
+
+  const motion = buildMotionIntervals(
+    splitGifs && rootValid ? (input.motionLayers ?? []) : [],
+    frameHeight,
+    validGifs,
+  );
+  for (const layer of motion.skipped) {
+    pushWarning(
+      'motion-overlaps-gif',
+      layer.nodeId,
+      layer.nodeName,
+      null,
+      `“${layer.nodeName}”의 Figma Motion 애니메이션이 GIF 이미지와 같은 높이에 있어 정지 상태로 내보냅니다.`,
+    );
+  }
+
   if (!rootValid || effectiveMaxJpegHeight < 1 || errors.length > 0) {
     return {
       canExport: false,
@@ -786,9 +820,8 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     }
   };
 
-  let cursor = 0;
+  const gifItems: Array<Omit<Extract<ExportPlanItem, { kind: 'gif' }>, 'index' | 'filename'>> = [];
   for (const gif of validGifs) {
-    pushStaticSpan(cursor, gif.top);
     const outputHeight = Math.max(1, Math.round(gif.gifFrameHeight * scale));
     const placement = computeImagePlacement({
       scaleMode: gif.candidate.scaleMode,
@@ -803,7 +836,7 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
     const isTransparent =
       gif.candidate.gifInspection?.ok === true &&
       gif.candidate.gifInspection.transparencyIssue !== null;
-    rawItems.push({
+    gifItems.push({
       kind: 'gif',
       width: frameWidth,
       height: gif.bottom - gif.top,
@@ -825,6 +858,47 @@ export function buildExportPlan(input: ExportPlanInput): ExportPlan {
       sliceOffsetY: Math.round(gif.sliceOffsetY * scale),
       imageMatrix: placement.matrix,
     });
+  }
+
+  for (const interval of motion.intervals) {
+    const height = interval.bottom - interval.top;
+    const outputHeight = Math.max(1, Math.round(height * scale));
+    const nodeName = interval.nodeNames.join(', ');
+    const itemWarnings: string[] = [];
+    if (outputWidth > MOTION_GIF_MAX_WIDTH || outputHeight > MOTION_GIF_MAX_HEIGHT) {
+      const msg = `“${nodeName}” 애니메이션 구간(${outputWidth}×${outputHeight} px)이 Figma의 GIF 출력 한도(${MOTION_GIF_MAX_WIDTH}×${MOTION_GIF_MAX_HEIGHT} px)보다 커서 화질이 떨어질 수 있습니다.`;
+      itemWarnings.push(msg);
+      pushWarning('motion-exceeds-gif-limit', interval.nodeId, nodeName, null, msg);
+    }
+    gifItems.push({
+      kind: 'gif',
+      width: frameWidth,
+      height,
+      top: interval.top,
+      bottom: interval.bottom,
+      warnings: itemWarnings,
+      gifWidth: outputWidth,
+      gifHeight: outputHeight,
+      sourceKey: `motion:${interval.nodeId}`,
+      nodeId: interval.nodeId,
+      nodeName,
+      fillIndex: -1,
+      imageHash: '',
+      sourceKind: 'motion',
+      manualFileName: null,
+      hasOverlay: false,
+      needsBackground: false,
+      outputHeight,
+      sliceOffsetY: 0,
+      imageMatrix: null,
+    });
+  }
+  gifItems.sort((a, b) => a.top - b.top);
+
+  let cursor = 0;
+  for (const gif of gifItems) {
+    pushStaticSpan(cursor, gif.top);
+    rawItems.push(gif);
     cursor = gif.bottom;
   }
   pushStaticSpan(cursor, frameHeight);

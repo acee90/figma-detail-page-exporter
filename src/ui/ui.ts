@@ -482,6 +482,8 @@ function computePlanForCurrentReport(): ExportPlan | null {
     frameHeight: report.frameHeight ?? 0,
     isRootAxisAligned: report.isRootAxisAligned,
     gifCandidates,
+    motionLayers: report.motionLayers,
+    isRootAnimated: report.isRootAnimated,
     unsupportedImageStrokeNodes: report.unsupportedImageStrokeNodes,
     maxStaticHeight: readMaxStaticHeightOption(),
     cutGuides: report.cutGuides,
@@ -1350,6 +1352,7 @@ window.addEventListener('message', (event: MessageEvent) => {
         status: msg.report.status,
         frameName: msg.report.frameName,
         fillCount: msg.report.fills.length,
+        motionLayerCount: msg.report.motionLayers.length,
         cleanedTempNodes: msg.report.cleanedTempNodes,
       });
       pruneInvalidManualMatches(msg.report);
@@ -1381,6 +1384,8 @@ window.addEventListener('message', (event: MessageEvent) => {
           ? '이미지 준비 중...'
           : msg.stage === 'reading-gif'
             ? `GIF 추출 중: ${msg.filename}`
+            : msg.stage === 'rendering-motion'
+              ? `애니메이션을 GIF로 변환 중: ${msg.filename}`
             : `${activeJobPlan.staticFormat} 생성 중: ${msg.filename}`;
       progressLabel.textContent = stageText;
       progressCount.textContent = `${msg.currentIndex} / ${msg.total}`;

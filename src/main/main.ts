@@ -6,7 +6,12 @@ import {
   type SelectionReport,
   type UiToMainMessage,
 } from '../core';
-import { analyzeFrameScene, computeFrameSnapshotHash } from './analyzer';
+import {
+  analyzeFrameScene,
+  collectMotionLayers,
+  computeFrameSnapshotHash,
+  readMotion,
+} from './analyzer';
 import { createT01Fixtures } from './fixtures';
 import {
   cleanupActiveTempNodesSync,
@@ -153,6 +158,8 @@ function makeNonOkReport(
     hasFractionalCanvasOrigin: false,
     isRootAxisAligned: true,
     fills: [],
+    motionLayers: [],
+    isRootAnimated: false,
     mixedFillNodeNames: [],
     unsupportedImageStrokeNodes: [],
     layers: [],
@@ -246,6 +253,8 @@ async function analyzeSelection(): Promise<void> {
     hasFractionalCanvasOrigin,
     isRootAxisAligned: sceneAnalysis.isRootAxisAligned,
     fills: sceneAnalysis.fills,
+    motionLayers: collectMotionLayers(node),
+    isRootAnimated: readMotion(node) !== null,
     mixedFillNodeNames: sceneAnalysis.mixedFillNodeNames,
     unsupportedImageStrokeNodes: sceneAnalysis.unsupportedImageStrokeNodes,
     layers: sceneAnalysis.layers,
@@ -316,7 +325,10 @@ async function runSequentialExport(
 
     const needsRenderSession = items.some(
       (item: ExportJobRequestItem) =>
-        item.kind === 'jpeg' || (item.kind === 'gif' && (item.hasOverlay || item.needsBackground)),
+        item.kind === 'jpeg' ||
+        item.sourceKind === 'motion' ||
+        item.hasOverlay ||
+        item.needsBackground,
     );
     if (needsRenderSession) {
       postToUi({
@@ -350,7 +362,20 @@ async function runSequentialExport(
 
       if (item.kind === 'gif') {
         let bytes: Uint8Array = new Uint8Array(0);
-        if (item.sourceKind === 'auto') {
+        if (item.sourceKind === 'motion') {
+          if (!session) {
+            throw new Error('애니메이션 렌더 세션이 초기화되지 않았습니다.');
+          }
+          postToUi({
+            type: 'export-progress',
+            jobId,
+            currentIndex: i + 1,
+            total: items.length,
+            filename: item.filename,
+            stage: 'rendering-motion',
+          });
+          bytes = await session.renderMotionGif(item.top, item.bottom);
+        } else if (item.sourceKind === 'auto') {
           postToUi({
             type: 'export-progress',
             jobId,
